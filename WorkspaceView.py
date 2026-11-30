@@ -51,6 +51,7 @@ from APIClient import (
     fancy_handle,
 )
 from file_thumbnails import FileThumbnailProvider
+from markdown_view import MarkdownView, find_readme, is_markdown
 from file_search import (
     WorkspaceSearchIndexer,
     SearchResultsModel,
@@ -1071,6 +1072,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         else:
             api_url = ""
             lens_url = ""
+        Utils.set_lens_url(lens_url)
         self.api = APIClient(
             self,
             "",
@@ -1101,6 +1103,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
         api_url = profile.api_url
         lens_url = profile.lens_url
+        Utils.set_lens_url(lens_url)
 
         if self.is_token_expired(access_token):
             self.logout()
@@ -1410,6 +1413,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.currentWorkspaceModel.thumbnailProvider = self.fileThumbnails
         self.form.fileList.setModel(self.currentWorkspaceModel)
         self.form.fileGrid.setModel(self.currentWorkspaceModel)
+        self.currentWorkspaceModel.modelReset.connect(self.updateFolderReadme)
         self.resetSearch()
         for view in (self.form.fileList, self.form.fileGrid):
             view.selectionModel().selectionChanged.connect(self.fileSelectionChanged)
@@ -1781,7 +1785,8 @@ class WorkspaceView(QtWidgets.QScrollArea):
             return
         # Without the versions/links tabs (e.g. a file not on Lens) the header
         # gets the whole pane: keep the preview at the height the user chose.
-        if self.form.detailsTabs.isVisible():
+        markdown = getattr(self, "markdownDetailsMode", False)
+        if self.form.detailsTabs.isVisible() and not markdown:
             self.previewHeight = header.height()
         height = header.height()
         if not self.form.detailsTabs.isVisible():
@@ -1870,6 +1875,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.setVersionListModel(None)
 
     def fileListClickedConnected(self, file_item):
+        self.leaveMarkdownDetails()
         self.currentDetailsFileItem = file_item
         fileName = file_item.name
         modelId = file_item.getModelId()
@@ -1942,6 +1948,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.showDetailsPlaceholder(message)
 
     def fileListClickedDisconnected(self, file_name):
+        self.leaveMarkdownDetails()
         path = self.currentWorkspaceModel.getFullPath()
         pixmap = self.get_local_pixmap(path, file_name)
         self.form.thumbnail_label.show()
@@ -1977,6 +1984,8 @@ class WorkspaceView(QtWidgets.QScrollArea):
             # self.currentModelId = None
             if file_item.is_folder:
                 self.showSelectionPanel([file_item])
+            elif is_markdown(file_item.name):
+                self.showMarkdownDetails(file_item)
             elif Utils.isOpenableByFreeCAD(file_item.getPath()):
                 if self.is_connected():
                     self.fileListClickedConnected(file_item)
@@ -2374,6 +2383,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
             lambda: self.setFileViewMode(FILE_VIEW_GRID)
         )
         self.setupSearch()
+        self.setupMarkdown()
         self.setFileViewMode(p.GetString("fileViewMode", FILE_VIEW_LIST))
 
     def setFileViewMode(self, mode):
@@ -2507,6 +2517,139 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.form.searchCountLabel.setStyleSheet(f"color: {muted};")
         self.form.searchCountLabel.setVisible(False)
 
+    # ####
+    # README / Markdown files
+    # ####
+
+    def setupMarkdown(self):
+        """The folder README under the file list, and a Preview tab in the
+        details for Markdown files."""
+        self.markdownDetailsMode = False
+
+        # file views and README in a vertical splitter (left pane)
+        views = self.form.fileViews
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical, self.form.fileBrowser)
+        splitter.setChildrenCollapsible(False)
+        self.form.fileBrowserLayout.replaceWidget(views, splitter)
+        splitter.addWidget(views)
+        self.folderReadme = MarkdownView(
+            splitter, collapsible=True, primary_style=PRIMARY_BUTTON_STYLE
+        )
+        splitter.addWidget(self.folderReadme)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        self.form.browserSplitter = splitter
+        self.folderReadme.setVisible(False)
+        self.folderReadme.saved.connect(self.markdownSaved)
+        self.folderReadme.collapsedChanged.connect(self.folderReadmeCollapsed)
+        self.folderReadme.setCollapsed(p.GetBool("readmeCollapsed", False))
+
+        # Preview tab in the details (only shown for Markdown files)
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setContentsMargins(0, 6, 0, 0)
+        self.detailsMarkdown = MarkdownView(tab, primary_style=PRIMARY_BUTTON_STYLE)
+        self.detailsMarkdown.saved.connect(self.markdownSaved)
+        self.detailsMarkdown.titleLabel.setVisible(False)  # name is in the header
+        layout.addWidget(self.detailsMarkdown)
+        self.form.markdownTab = tab
+        tabs = self.form.detailsTabs
+        tabs.insertTab(0, tab, "Preview")
+        tabs.setTabVisible(tabs.indexOf(tab), False)
+        tabs.setCurrentWidget(self.form.versionsTab)
+
+    def folderReadmeCollapsed(self, collapsed):
+        p.SetBool("readmeCollapsed", collapsed)
+        readme = self.folderReadme
+        if collapsed:
+            # only the header row stays, the file list gets the space
+            readme.setMaximumHeight(readme.sizeHint().height())
+        else:
+            readme.setMaximumHeight(16777215)
+            self.restoreSplitterState(self.form.browserSplitter, "browserSplitterState")
+
+    def updateFolderReadme(self, *args):
+        """Show the README of the current folder under the file list."""
+        readme = getattr(self, "folderReadme", None)
+        if readme is None:
+            return
+        wsm = self.currentWorkspaceModel
+        path = None
+        if wsm is not None and not self.isSearching():
+            path = find_readme(wsm.getFullPath())
+        if path is None:
+            if readme.isEditing():
+                readme.finishEditing()
+            readme.setVisible(False)
+            return
+        readme.load(path)
+        readme.setVisible(True)
+
+    def setDetailsTabsForMarkdown(self, markdown):
+        tabs = self.form.detailsTabs
+        tabs.setTabVisible(tabs.indexOf(self.form.markdownTab), markdown)
+        tabs.setTabVisible(tabs.indexOf(self.form.versionsTab), not markdown)
+        tabs.setTabVisible(tabs.indexOf(self.form.linksTab), not markdown)
+        tabs.setCurrentWidget(
+            self.form.markdownTab if markdown else self.form.versionsTab
+        )
+
+    def showMarkdownDetails(self, file_item):
+        """A Markdown file: its status and actions, and a preview to edit."""
+        self.currentDetailsFileItem = file_item
+        self.showFileDetailsPanel()
+        self.form.thumbnail_label.hide()
+        self.form.fileNameLabel.setText(file_item.name)
+        self.form.viewOnlineBtn.setVisible(False)
+        self.form.makeActiveBtn.setVisible(False)
+        self.form.linkDetails.setVisible(False)
+        self.updateFileStatusLabel(file_item)
+        self.setVersionListModel(None)
+
+        if not self.markdownDetailsMode:
+            self.markdownDetailsMode = True
+            header = max(self.form.fileHeader.minimumSizeHint().height(), 110)
+            self.form.detailsSplitter.setSizes([header, 10000])
+        self.setDetailsTabsForMarkdown(True)
+        self.form.detailsTabs.setVisible(True)
+
+        path = file_item.getPath()
+        if os.path.isfile(path):
+            self.detailsMarkdown.load(path)
+        else:
+            self.detailsMarkdown.showMessage(
+                file_item.name,
+                "This file is on Lens but not downloaded yet.\n\n"
+                "Use Download above to view and edit it.",
+            )
+
+    def leaveMarkdownDetails(self):
+        """Back to the normal details (thumbnail, versions, share links)."""
+        if not getattr(self, "markdownDetailsMode", False):
+            return
+        if self.detailsMarkdown.isEditing():
+            self.detailsMarkdown.finishEditing()
+        self.markdownDetailsMode = False
+        self.setDetailsTabsForMarkdown(False)
+        self.form.thumbnail_label.show()
+        self.restoreSplitterState(self.form.detailsSplitter, "detailsSplitterState")
+
+    def markdownSaved(self, path):
+        """A Markdown file was edited: update its status (now newer than on
+        Lens, so it can be uploaded) and the other view of the same file."""
+        for view in (self.folderReadme, self.detailsMarkdown):
+            if view.path and os.path.normcase(view.path) == os.path.normcase(path):
+                view.load(path)
+        wsm = self.currentWorkspaceModel
+        if wsm is None:
+            return
+        with wait_cursor():
+            self.handle_api_call(wsm.refreshModel, "")
+        self.refreshSearchIndex()
+        item = getattr(self, "currentDetailsFileItem", None)
+        if self.markdownDetailsMode and item is not None:
+            self.reselectFile(item.name)
+
     def searchResultsView(self):
         """The results view matching the selected view (list or thumbnails)."""
         if self.currentFileViewMode() == FILE_VIEW_GRID:
@@ -2565,6 +2708,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
         results = search_entries(indexer.entries, query)
         self.searchModel.setResults(results, indexer.server_checked, wsm.path)
+        self.folderReadme.setVisible(False)  # results span the whole workspace
         self.form.fileViews.setCurrentWidget(self.searchResultsView())
 
         if indexer.building and not indexer.entries:
@@ -2588,6 +2732,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
     def exitSearchView(self):
         self.form.fileViews.setCurrentWidget(self.activeFileView())
         self.form.searchCountLabel.setVisible(False)
+        self.updateFolderReadme()
 
     def clearSearch(self):
         edit = self.form.fileSearchEdit
@@ -2762,6 +2907,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         return result
 
     def showSelectionPanel(self, items):
+        self.leaveMarkdownDetails()
         self.selectionItems = list(items)
         self.currentDetailsFileItem = None
         self.ensureDetailsPaneShown()
@@ -2970,6 +3116,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         return [
             (self.form.workspaceSplitter, "workspaceSplitterState"),
             (self.form.detailsSplitter, "detailsSplitterState"),
+            (self.form.browserSplitter, "browserSplitterState"),
             (self.form.versionsSplitter, "versionsSplitterState"),
         ]
 
@@ -2994,6 +3141,9 @@ class WorkspaceView(QtWidgets.QScrollArea):
         return False
 
     def saveSplitterState(self, splitter, key):
+        markdown = getattr(self, "markdownDetailsMode", False)
+        if splitter is self.form.detailsSplitter and markdown:
+            return  # compact header for Markdown files, not the preview size
         state = splitter.saveState().toBase64().data().decode("ascii")
         p.SetString(key, state)
 
@@ -3021,6 +3171,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
     def showDetailsPlaceholder(self, message=DETAILS_PLACEHOLDER):
         """Keep the details pane in place (no jumping layout), with a hint."""
+        self.leaveMarkdownDetails()
         self.ensureDetailsPaneShown()
         self.hideSelectionPanel()
         self.form.detailsSplitter.setVisible(False)
@@ -3764,6 +3915,9 @@ class WorkspaceView(QtWidgets.QScrollArea):
             modelId = getattr(versionModel, "model_id", None)
 
         logger.debug(f"modelId: {modelId}")
+        if not Utils.env.lens_url:
+            logger.warn("No Lens URL is set for this profile (Manage Profiles)")
+            return
         if modelId is not None:
             url = f"{Utils.env.lens_url}model/{modelId}"
             logger.debug(f"Opening {url}")

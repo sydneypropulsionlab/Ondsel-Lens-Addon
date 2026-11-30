@@ -100,6 +100,15 @@ class __OndselEnv:
 env = __OndselEnv()
 
 
+def set_lens_url(lens_url):
+    """Point the (older) env.lens_url / env.about_url at the Lens server of the
+    current profile.  Code builds links as f"{env.lens_url}model/<id>", so the
+    URL must end with a slash; empty when no server is known."""
+    url = (lens_url or "").strip().rstrip("/")
+    env.lens_url = f"{url}/" if url else ""
+    env.about_url = env.lens_url
+
+
 def joinPath(first, second):
     return os.path.join(first, second).replace("\\", "/")
     # return os.path.normpath(os.path.join(first, second))
