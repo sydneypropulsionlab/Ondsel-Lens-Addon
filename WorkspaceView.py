@@ -3,6 +3,10 @@
 # SPDX-License-Identifier: LGPL-2.0-or-later
 
 import os
+import io
+import html
+import threading
+import zipfile
 from datetime import datetime
 
 import shutil
@@ -46,10 +50,12 @@ from APIClient import (
     APICallResult,
     fancy_handle,
 )
+from file_thumbnails import FileThumbnailProvider
 from Workspace import (
     WorkspaceModel,
     ServerWorkspaceModel,
     FileStatus,
+    format_timestamp_ms,
 )
 from markdown import markdown_to_html
 from views.admin_promotions_view import AdminPromotionsView
@@ -93,6 +99,192 @@ MAX_LENGTH_BASE_FILENAME = 30
 MAX_LENGTH_WORKSPACE_NAME = 33
 ELLIPSES = "..."
 MAX_INT32 = (1 << 31) - 1
+SPLITTER_HANDLE_WIDTH = 8
+# Make the draggable bars between panes visible, and highlight them on hover
+SPLITTER_STYLE = """
+QSplitter::handle {
+    background-color: rgba(140, 140, 140, 95);
+    border-radius: 3px;
+}
+QSplitter::handle:horizontal { margin: 0px 2px; }
+QSplitter::handle:vertical { margin: 2px 0px; }
+QSplitter::handle:hover, QSplitter::handle:pressed {
+    background-color: palette(highlight);
+}
+"""
+
+
+# The thumbnail is shown as a card; THUMBNAIL_INSET = 2 * (padding + border)
+THUMBNAIL_STYLE = """
+QLabel#thumbnail_label {
+    background-color: rgba(127, 127, 127, 22);
+    border: 1px solid rgba(127, 127, 127, 80);
+    border-radius: 6px;
+    padding: 6px;
+}
+QLabel#thumbnail_label:hover {
+    border: 1px solid palette(highlight);
+}
+"""
+THUMBNAIL_INSET = 14
+THUMBNAIL_MIN_HEIGHT = 110  # smallest height of the preview pane (px)
+TABLES_MIN_HEIGHT = 150  # space always kept for the versions/links tabs (px)
+DETAILS_PLACEHOLDER = "Select a file to see its preview, versions and share links"
+
+# The one obvious action for a file that is not in sync: (button, kind, hint)
+SYNC_ACTIONS = {
+    FileStatus.UNTRACKED: (
+        "Upload to Lens",
+        "upload",
+        "This file is only on your computer. Upload it to Lens to keep its "
+        "version history and to share it.",
+    ),
+    FileStatus.SERVER_COPY_OUTDATED: (
+        "Upload changes",
+        "upload",
+        "Your local copy has changes that are not on Lens yet.",
+    ),
+    FileStatus.LOCAL_COPY_OUTDATED: (
+        "Download latest",
+        "download",
+        "A newer version of this file is available on Lens.",
+    ),
+    FileStatus.SERVER_ONLY: (
+        "Download",
+        "download",
+        "This file is on Lens but not downloaded to this computer yet.",
+    ),
+}
+
+# Primary (call to action) button
+PRIMARY_BUTTON_STYLE = """
+QPushButton {
+    background-color: palette(highlight);
+    color: palette(highlighted-text);
+    border: 1px solid palette(highlight);
+    border-radius: 4px;
+    padding: 4px 14px;
+    font-weight: 600;
+}
+QPushButton:hover { border: 1px solid palette(highlighted-text); }
+QPushButton:pressed { padding-top: 5px; padding-bottom: 3px; }
+"""
+
+
+def muted_color(widget):
+    """A secondary text color that is readable in light and dark themes."""
+    palette = widget.palette()
+    text = palette.color(QtGui.QPalette.WindowText)
+    window = palette.color(QtGui.QPalette.Window)
+    mix = 0.62
+    return QtGui.QColor(
+        int(text.red() * mix + window.red() * (1 - mix)),
+        int(text.green() * mix + window.green() * (1 - mix)),
+        int(text.blue() * mix + window.blue() * (1 - mix)),
+    )
+
+
+def badge_style(color):
+    """Style sheet for a small rounded status pill in the given color."""
+    r, g, b = color.red(), color.green(), color.blue()
+    return (
+        f"QLabel {{ color: rgb({r},{g},{b}); "
+        f"background-color: rgba({r},{g},{b},38); "
+        f"border: 1px solid rgba({r},{g},{b},120); "
+        "border-radius: 9px; padding: 1px 9px; font-weight: 600; }"
+    )
+
+
+def event_global_y(event):
+    """Global y position of a mouse event (PySide2 and PySide6)."""
+    if hasattr(event, "globalPosition"):
+        return int(event.globalPosition().y())
+    return event.globalPos().y()
+
+
+def fetch_version_thumbnail(api, version, is_fcstd):
+    """Return the PNG bytes of the thumbnail of a server version, or None.
+
+    Runs in a background thread: no Qt GUI objects here.  First tries the
+    thumbnail Lens generated for the version, otherwise downloads the version
+    and reads the thumbnail that FreeCAD embeds in every .FCStd file.
+    """
+    url = version.get("thumbnailUrlCache")
+    if url:
+        try:
+            response = requests.get(url, timeout=30)
+            if response.status_code == 200 and response.content:
+                return response.content
+        except requests.exceptions.RequestException as e:
+            logger.debug(f"Version thumbnail url failed: {e}")
+
+    unique_name = version.get("uniqueFileName")
+    if is_fcstd and unique_name:
+        buffer = io.BytesIO()
+        api.downloadFileFromServerUsingHandle(unique_name, buffer)
+        try:
+            with zipfile.ZipFile(buffer) as archive:
+                return archive.read("thumbnails/Thumbnail.png")
+        except (zipfile.BadZipFile, KeyError):
+            return None
+    return None
+
+
+class VersionThumbnailLoader(QtCore.QObject):
+    """Loads version thumbnails in background threads.
+
+    `loaded(version_id, png_bytes)` is emitted in the GUI thread; png_bytes is
+    empty when the version has no thumbnail.
+    """
+
+    loaded = QtCore.Signal(str, object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pending = set()
+
+    def load(self, api, version, is_fcstd):
+        version_id = version["_id"]
+        if version_id in self.pending:
+            return
+        self.pending.add(version_id)
+        thread = threading.Thread(
+            target=self._run, args=(api, dict(version), is_fcstd), daemon=True
+        )
+        thread.start()
+
+    def _run(self, api, version, is_fcstd):
+        data = b""
+        try:
+            data = fetch_version_thumbnail(api, version, is_fcstd) or b""
+        except Exception as e:  # never let a preview break the UI
+            logger.debug(f"Could not load the thumbnail of a version: {e}")
+        self.pending.discard(version["_id"])
+        self.loaded.emit(version["_id"], data)
+
+
+class EventHandlerFilter(QtCore.QObject):
+    """Forwards the events of a widget to a handler(obj, event) -> bool."""
+
+    def __init__(self, handler, parent=None):
+        super().__init__(parent)
+        self.handler = handler
+
+    def eventFilter(self, obj, event):
+        return bool(self.handler(obj, event))
+
+
+class ResizeWatcher(QtCore.QObject):
+    """Calls a function whenever the watched widget is resized."""
+
+    def __init__(self, callback, parent=None):
+        super().__init__(parent)
+        self.callback = callback
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.Resize:
+            self.callback()
+        return False
 CONFIG_PATH = FreeCAD.getUserConfigDir()
 FILENAME_USER_CFG = "user.cfg"
 FILENAME_SYS_CFG = "system.cfg"
@@ -159,44 +351,6 @@ class UpdateManager:
         addonManager.Activated()
 
 
-# Simple delegate drawing an icon and text
-class FileListDelegate(QStyledItemDelegate):
-    def paint(self, painter, option, index):
-        # Get the data for the current index
-        if not index.isValid():
-            return
-
-        fileName, status, isFolder = index.data(
-            WorkspaceModel.NameStatusAndIsFolderRole
-        )
-
-        if option.state & QStyle.State_Selected:
-            painter.fillRect(option.rect, option.palette.highlight())
-        icon_rect = QtCore.QRect(option.rect.left(), option.rect.top(), 16, 16)
-        text_rect = QtCore.QRect(
-            option.rect.left() + 20,
-            option.rect.top(),
-            option.rect.width() - 20,
-            option.rect.height(),
-        )
-        if isFolder:
-            icon = QtGui.QIcon.fromTheme("back", QtGui.QIcon(":/icons/folder.svg"))
-        else:
-            icon = QtGui.QIcon.fromTheme(
-                "back", QtGui.QIcon(":/icons/document-new.svg")
-            )
-        icon.paint(painter, icon_rect)
-        textToDisplay = renderFileName(fileName)
-        if status:
-            textToDisplay += " (" + str(status) + ")"
-
-        fontMetrics = painter.fontMetrics()
-        elidedText = fontMetrics.elidedText(
-            textToDisplay, QtGui.Qt.ElideRight, option.rect.width()
-        )
-        painter.drawText(text_rect, QtCore.Qt.AlignLeft, elidedText)
-
-
 def renderFileName(fileName):
     base, extension = os.path.splitext(fileName)
     if len(base) > MAX_LENGTH_BASE_FILENAME:
@@ -206,6 +360,130 @@ def renderFileName(fileName):
         return base[:lengthPrefix] + ELLIPSES + base[-lengthSuffix:] + extension
     else:
         return fileName
+
+
+FILE_VIEW_LIST = "list"
+FILE_VIEW_GRID = "grid"
+# Thumbnail sizes (px) per view: (minimum, default, maximum), set with the slider
+THUMB_SIZES = {
+    "list": (20, 28, 96),
+    "grid": (64, 112, 256),
+}
+
+
+def make_view_icon(kind, color):
+    """Draw the list/grid toggle icons in the theme's text color."""
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    painter.setPen(QtCore.Qt.NoPen)
+    painter.setBrush(color)
+    if kind == FILE_VIEW_LIST:
+        for i in range(3):
+            y = 6 + i * 8
+            painter.drawRoundedRect(QtCore.QRectF(4, y, 6, 5), 1, 1)
+            painter.drawRoundedRect(QtCore.QRectF(13, y + 1, 15, 3), 1, 1)
+    else:
+        for x in (4, 18):
+            for y in (4, 18):
+                painter.drawRoundedRect(QtCore.QRectF(x, y, 10, 10), 2, 2)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class FileListRowDelegate(QStyledItemDelegate):
+    """Rows of the list view are tall enough for the small thumbnails."""
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        icon_height = self.parent().iconSize().height()
+        size.setHeight(max(size.height(), icon_height + 4))
+        return size
+
+
+class FileGridDelegate(QStyledItemDelegate):
+    """Draws a file as a card: square thumbnail, name and colored status."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setIconSize(THUMB_SIZES["grid"][1])
+
+    def setIconSize(self, icon):
+        """Size of the square thumbnail; the card grows with it."""
+        self.ICON = icon
+        self.CELL = QtCore.QSize(icon + 36, icon + 60)
+
+    def sizeHint(self, option, index):
+        return self.CELL
+
+    def paint(self, painter, option, index):
+        if not index.isValid():
+            return
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        palette = option.palette
+        rect = option.rect.adjusted(4, 4, -4, -4)
+        card = QtCore.QRectF(rect)
+
+        if option.state & QStyle.State_Selected:
+            highlight = palette.color(QtGui.QPalette.Highlight)
+            fill = QtGui.QColor(highlight)
+            fill.setAlpha(70)
+            painter.setBrush(fill)
+            painter.setPen(highlight)
+            painter.drawRoundedRect(card, 6, 6)
+        elif option.state & QStyle.State_MouseOver:
+            painter.setBrush(QtGui.QColor(127, 127, 127, 40))
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.drawRoundedRect(card, 6, 6)
+
+        icon_rect = QtCore.QRect(
+            rect.center().x() - self.ICON // 2, rect.top() + 6, self.ICON, self.ICON
+        )
+        icon = index.data(QtCore.Qt.DecorationRole)
+        if isinstance(icon, QIcon):
+            icon.paint(painter, icon_rect)
+
+        # a dot in the status color on files that are not in sync
+        file_status = index.data(WorkspaceModel.StatusRole)
+        if isinstance(file_status, FileStatus) and file_status != FileStatus.SYNCED:
+            radius = 7
+            center = QtCore.QPointF(
+                icon_rect.right() - radius - 2, icon_rect.top() + radius + 2
+            )
+            painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 170), 2))
+            painter.setBrush(file_status.color())
+            painter.drawEllipse(center, radius, radius)
+
+        metrics = option.fontMetrics
+        name_rect = QtCore.QRect(
+            rect.left() + 6, icon_rect.bottom() + 6, rect.width() - 12, metrics.height()
+        )
+        name = index.data(QtCore.Qt.DisplayRole) or ""
+        painter.setPen(palette.color(QtGui.QPalette.Text))
+        painter.drawText(
+            name_rect,
+            QtCore.Qt.AlignCenter,
+            metrics.elidedText(name, QtCore.Qt.ElideMiddle, name_rect.width()),
+        )
+
+        status_index = index.model().index(index.row(), WorkspaceModel.COL_STATUS)
+        status = status_index.data(QtCore.Qt.DisplayRole)
+        if status:
+            color = status_index.data(QtCore.Qt.ForegroundRole)
+            small = QtGui.QFont(option.font)
+            if small.pointSizeF() > 0:
+                small.setPointSizeF(max(small.pointSizeF() * 0.88, 7))
+            painter.setFont(small)
+            if isinstance(color, QtGui.QColor):
+                painter.setPen(color)
+            painter.drawText(
+                name_rect.translated(0, metrics.height() + 2),
+                QtCore.Qt.AlignCenter,
+                status,
+            )
+        painter.restore()
 
 
 class LinkListDelegate(QStyledItemDelegate):
@@ -404,14 +682,20 @@ class WorkspaceView(QtWidgets.QScrollArea):
         )
         self.setup_workspaces_list()
 
-        self.filesDelegate = FileListDelegate(self)
-        self.form.fileList.setItemDelegate(self.filesDelegate)
         self.form.fileList.doubleClicked.connect(self.fileListDoubleClicked)
         self.form.fileList.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.form.fileList.customContextMenuRequested.connect(self.showFileContextMenu)
         self.form.fileList.clicked.connect(self.fileListClicked)
 
-        self.form.versionsComboBox.activated.connect(self.versionClicked)
+        self.form.fileGrid.doubleClicked.connect(self.fileListDoubleClicked)
+        self.form.fileGrid.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.form.fileGrid.customContextMenuRequested.connect(self.showFileContextMenu)
+        self.form.fileGrid.clicked.connect(self.fileListClicked)
+
+        self.form.versionsView.doubleClicked.connect(
+            lambda index: self.versionClicked(index.row())
+        )
+        self.setupWorkspaceLayout()
 
         self.linksDelegate = LinkListDelegate(self)
         self.linksDelegate.iconShareClicked.connect(self.shareShareLinkClicked)
@@ -441,7 +725,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.form.viewOnlineBtn.clicked.connect(self.openModelOnline)
         self.form.makeActiveBtn.clicked.connect(self.makeActive)
 
-        self.form.fileDetails.setVisible(False)
+        self.showDetailsPlaceholder()
 
         explainText = cleandoc(
             """
@@ -883,13 +1167,14 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.current_workspace = None
         self.currentWorkspaceModel = None
         self.form.fileList.setModel(None)
+        self.form.fileGrid.setModel(None)
         if self.workspacesModel:
             self.workspacesModel.removeWorkspaces()
         self.workspacesModel = None
         self.form.workspaceListView.setModel(self.workspacesModel)
         self.switch_view()
         self.form.workspaceNameLabel.setText("")
-        self.form.fileDetails.setVisible(False)
+        self.showDetailsPlaceholder()
 
     def to_no_profile_selected(self):
         self.clear_workspace_view_data()
@@ -1062,7 +1347,10 @@ class WorkspaceView(QtWidgets.QScrollArea):
             files_path=get_files_path(profile),
         )
         self.setWorkspaceNameLabel()
+        self.currentWorkspaceModel.thumbnailProvider = self.fileThumbnails
         self.form.fileList.setModel(self.currentWorkspaceModel)
+        self.form.fileGrid.setModel(self.currentWorkspaceModel)
+        self.configureFileListColumns()
         self.switch_view()
 
     def leaveWorkspace(self):
@@ -1074,10 +1362,11 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.current_workspace = None
         self.currentWorkspaceModel = None
         self.form.fileList.setModel(None)
+        self.form.fileGrid.setModel(None)
         self.workspacesModel.refreshModel()
         self.switch_view()
         self.form.workspaceNameLabel.setText("")
-        self.form.fileDetails.setVisible(False)
+        self.showDetailsPlaceholder()
 
     def switch_view(self):
         isFileView = self.current_workspace is not None
@@ -1086,13 +1375,10 @@ class WorkspaceView(QtWidgets.QScrollArea):
         if isFileView:
             self.form.workspaceListView.setVisible(False)
             self.form.WorkspaceDetails.setVisible(True)
-            self.form.fileList.setVisible(True)
-            self.form.fileList.setSizePolicy(
-                QSizePolicy.Preferred, QSizePolicy.Expanding
-            )
+            self.form.workspaceSplitter.setVisible(True)
         else:
             self.form.WorkspaceDetails.setVisible(False)
-            self.form.fileList.setVisible(False)
+            self.form.workspaceSplitter.setVisible(False)
             self.form.workspaceListView.setVisible(True)
 
     def backClicked(self):
@@ -1196,7 +1482,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         throws an APIClientException
         """
         wsm = self.currentWorkspaceModel
-        fileItem = wsm.data(index)
+        fileItem = wsm.data(index, WorkspaceModel.FileItemRole)
         if fileItem.is_folder:
             wsm.openDirectory(index)
         else:
@@ -1276,8 +1562,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
         Refreshes the workspace model in any case.
         """
-        comboBox = self.form.versionsComboBox
-        versionModel = comboBox.model()
+        versionModel = self.form.versionsView.model()
         wsm = self.currentWorkspaceModel
 
         # if the current file is already a version, then simply download
@@ -1347,9 +1632,9 @@ class WorkspaceView(QtWidgets.QScrollArea):
             logger.error(f"Unknown error: {message}")
 
     def versionClicked(self, row):
-        comboBox = self.form.versionsComboBox
-
-        versionModel = comboBox.model()
+        versionModel = self.form.versionsView.model()
+        if not isinstance(versionModel, OndselVersionModel):
+            return
         indexVersion = versionModel.index(row, 0)
 
         version = versionModel.data(indexVersion, role=QtCore.Qt.UserRole)
@@ -1362,8 +1647,9 @@ class WorkspaceView(QtWidgets.QScrollArea):
             # assumes that wsm has refreshed
             newFileItem = wsm.getFileItemFileId(fileItem.serverFileDict["_id"])
             versionModel.refreshModel(newFileItem)
-            comboBox.setCurrentIndex(versionModel.getCurrentIndex())
+            self.selectVersionRow(versionModel.getCurrentIndex())
             self.form.makeActiveBtn.setVisible(versionModel.canBeMadeActive())
+            self.updateFileStatusLabel(newFileItem)
             return newFileItem
 
         def trySetVersion():
@@ -1408,20 +1694,119 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
         return pixmap
 
+    def setThumbnail(self, pixmap, overlay=False):
+        """Show a thumbnail; it is scaled to the space the user gives it.
+
+        overlay: the pixmap is a loading/unavailable state, not a real thumbnail.
+        """
+        if pixmap is None or pixmap.isNull():
+            pixmap = self.get_default_pixmap()
+        self.thumbnailPixmap = pixmap
+        if not overlay:
+            self.realThumbnailPixmap = pixmap
+        self.rescaleThumbnail()
+
+    def rescaleThumbnail(self):
+        """Fit the thumbnail to the header pane: as tall as the pane, at most
+        half of its width (the share the layout gives it).  Only a maximum width
+        is set on the label so it never stops the user from shrinking the pane."""
+        label = self.form.thumbnail_label
+        header = self.form.fileHeader
+        pixmap = getattr(self, "thumbnailPixmap", None)
+        if pixmap is None or pixmap.isNull():
+            return
+        # Without the versions/links tabs (e.g. a file not on Lens) the header
+        # gets the whole pane: keep the preview at the height the user chose.
+        if self.form.detailsTabs.isVisible():
+            self.previewHeight = header.height()
+        height = header.height()
+        if not self.form.detailsTabs.isVisible():
+            height = min(height, getattr(self, "previewHeight", 260))
+        width = int(header.width() * 0.5) - THUMBNAIL_INSET
+        height -= THUMBNAIL_INSET
+        if width < 2 or height < 2:
+            return
+        scaled = pixmap.scaled(
+            width, height, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation
+        )
+        # the card hugs the image (maximum sizes never block shrinking the pane)
+        label.setMaximumWidth(
+            max(scaled.width() + THUMBNAIL_INSET, label.minimumWidth())
+        )
+        label.setMaximumHeight(
+            max(scaled.height() + THUMBNAIL_INSET, label.minimumHeight())
+        )
+        label.setPixmap(scaled)
+
+    def thumbnailEvent(self, obj, event):
+        """Drag the thumbnail up/down to resize it, double-click to enlarge."""
+        QEvent = QtCore.QEvent
+        etype = event.type()
+        splitter = self.form.detailsSplitter
+        if etype == QEvent.MouseButtonDblClick:
+            self.thumbnailDrag = None
+            self.showThumbnailPreview()
+            return True
+        if etype == QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
+            self.thumbnailDrag = (event_global_y(event), splitter.sizes())
+            return True
+        drag = getattr(self, "thumbnailDrag", None)
+        if etype == QEvent.MouseMove and drag:
+            start_y, sizes = drag
+            total = sum(sizes)
+            top = sizes[0] + event_global_y(event) - start_y
+            top = max(THUMBNAIL_MIN_HEIGHT, min(top, total - TABLES_MIN_HEIGHT))
+            splitter.setSizes([top, total - top])
+            return True
+        if etype == QEvent.MouseButtonRelease and drag:
+            self.thumbnailDrag = None
+            self.saveSplitterState(splitter, "detailsSplitterState")
+            return True
+        return False
+
+    def showThumbnailPreview(self):
+        """Show the thumbnail in a larger window."""
+        pixmap = getattr(self, "thumbnailPixmap", None)
+        if pixmap is None or pixmap.isNull():
+            return
+        screen = QApplication.primaryScreen().availableGeometry()
+        max_side = int(min(screen.width(), screen.height()) * 0.7)
+        # enlarge small thumbnails, but not beyond 4x (it would only get blurry)
+        side = min(max_side, max(pixmap.width(), pixmap.height()) * 4)
+        scaled = pixmap.scaled(
+            side, side, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation
+        )
+
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(self.form.fileNameLabel.text() or "Preview")
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.setContentsMargins(8, 8, 8, 8)
+        image = QtWidgets.QLabel(dialog)
+        image.setPixmap(scaled)
+        image.setAlignment(QtCore.Qt.AlignCenter)
+        image.setToolTip("Click to close")
+        image.mousePressEvent = lambda event: dialog.accept()
+        layout.addWidget(image)
+        dialog.exec_()
+
     def updateThumbnail(self, fileItem):
-        pixmap = self.get_pixmap(fileItem)
-        self.form.thumbnail_label.setFixedSize(pixmap.width(), pixmap.height())
-        self.form.thumbnail_label.setPixmap(pixmap)
+        """Show the thumbnail of the file itself (not of a selected version)."""
+        self.thumbnailVersionId = None  # ignore version thumbnails still loading
+        self.form.thumbnail_label.setToolTip(
+            "Drag up or down to resize the preview. Double-click to enlarge."
+        )
+        self.setThumbnail(self.get_pixmap(fileItem))
 
     def hideLinkVersionDetails(self):
         self.form.viewOnlineBtn.setVisible(False)
         self.form.makeActiveBtn.setVisible(False)
         self.form.linkDetails.setVisible(False)
-        self.form.fileDetails.setVisible(True)
+        self.showFileDetailsPanel()
         self.form.linksView.setModel(None)
         self.setVersionListModel(None)
 
     def fileListClickedConnected(self, file_item):
+        self.currentDetailsFileItem = file_item
         fileName = file_item.name
         modelId = file_item.getModelId()
         # if file_item.serverFileDict and "modelId" in file_item.serverFileDict:
@@ -1429,18 +1814,15 @@ class WorkspaceView(QtWidgets.QScrollArea):
         #     # open models online
         #     self.currentModelId = file_item.serverFileDict["modelId"]
         self.updateThumbnail(file_item)
-        self.form.fileNameLabel.setText(renderFileName(fileName))
+        self.form.fileNameLabel.setText(fileName)
+        self.updateFileStatusLabel(file_item)
 
         version_model = None
         self.links_model = None
 
-        self.form.fileList.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        self.form.fileDetails.setSizePolicy(
-            QSizePolicy.Preferred, QSizePolicy.Expanding
-        )
         self.form.thumbnail_label.show()
         self.form.fileNameLabel.show()
-        self.form.fileDetails.setVisible(True)
+        self.showFileDetailsPanel()
 
         # It seems an idea to have the values below as default to then set them when
         # initializing the models succeeds.  However, this leads to a jumping file list,
@@ -1466,37 +1848,56 @@ class WorkspaceView(QtWidgets.QScrollArea):
             hideDetails()
 
         self.form.linksView.setModel(self.links_model)
+        if self.links_model is not None:
+            for signal in (
+                self.links_model.rowsInserted,
+                self.links_model.rowsRemoved,
+                self.links_model.modelReset,
+            ):
+                signal.connect(self.updateDetailsTabTitles)
         self.setVersionListModel(version_model)
+        self.updateDetailsTabTitles()
 
-    def hideFileDetails(self):
-        """Hide all the links/thumbnails/etc"""
-        self.form.thumbnail_label.hide()
-        self.form.fileNameLabel.hide()
+    def updateDetailsTabTitles(self, *args):
+        """Show the number of versions and share links in the tab titles."""
+        tabs = self.form.detailsTabs
+        for widget, title, model in (
+            (self.form.versionsTab, "Versions", self.form.versionsView.model()),
+            (self.form.linksTab, "Share links", self.form.linksView.model()),
+        ):
+            count = model.rowCount() if model is not None else 0
+            text = f"{title} ({count})" if count else title
+            tabs.setTabText(tabs.indexOf(widget), text)
+
+    def hideFileDetails(self, message=DETAILS_PLACEHOLDER):
+        """Hide all the links/thumbnails/etc and show a hint instead"""
+        self.currentDetailsFileItem = None
         self.form.viewOnlineBtn.setVisible(False)
         self.form.makeActiveBtn.setVisible(False)
         self.form.linkDetails.setVisible(False)
-        self.form.fileDetails.setVisible(False)
-        self.form.fileList.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        self.showDetailsPlaceholder(message)
 
     def fileListClickedDisconnected(self, file_name):
         path = self.currentWorkspaceModel.getFullPath()
         pixmap = self.get_local_pixmap(path, file_name)
-        if pixmap is None:
-            pixmap = self.get_default_pixmap()
-        width = pixmap.width() if pixmap else Utils.SIZE_PIXMAP
-        height = pixmap.height() if pixmap else Utils.SIZE_PIXMAP
         self.form.thumbnail_label.show()
-        self.form.thumbnail_label.setFixedSize(width, height)
-        self.form.thumbnail_label.setPixmap(pixmap)
-        self.form.fileNameLabel.setText(renderFileName(file_name))
+        self.thumbnailVersionId = None
+        self.setThumbnail(pixmap)
+        self.form.fileNameLabel.setText(file_name)
         self.form.fileNameLabel.show()
+        self.currentDetailsFileItem = None
+        self.setStatusBadge("Offline", muted_color(self.form.fileStatusLabel))
+        self.form.fileStatusLabel.setText("Not connected to Lens")
+        self.updateSyncAction(None)
         self.hideLinkVersionDetails()
 
     def fileListClicked(self, index):
         # This function is also executed once in case of a double click. It is best to
         # do as little modifications to the state as possible.
         with wait_cursor():
-            file_item = self.currentWorkspaceModel.data(index)
+            file_item = self.currentWorkspaceModel.data(
+                index, WorkspaceModel.FileItemRole
+            )
             fileName = file_item.name
             # self.currentModelId = None
             if Utils.isOpenableByFreeCAD(file_item.getPath()):
@@ -1504,8 +1905,14 @@ class WorkspaceView(QtWidgets.QScrollArea):
                     self.fileListClickedConnected(file_item)
                 else:
                     self.fileListClickedDisconnected(fileName)
+            elif file_item.is_folder:
+                self.hideFileDetails(
+                    f"{file_item.name}\n\nDouble-click to open this folder"
+                )
             else:
-                self.hideFileDetails()
+                self.hideFileDetails(
+                    f"{file_item.name}\n\nNo preview available for this file type"
+                )
 
     def getServerThumbnail(self, fileName, path, fileId):
         # check if we have stored the thumbnail locally already.
@@ -1521,15 +1928,530 @@ class WorkspaceView(QtWidgets.QScrollArea):
         return pixmap
 
     def setVersionListModel(self, model):
+        view = self.form.versionsView
         if model is None:
-            self.form.versionsComboBox.clear()
-            emptyModel = QtCore.QStringListModel()
-            self.form.versionsComboBox.setModel(emptyModel)
-            self.form.versionsComboBox.setVisible(False)
+            view.setModel(None)
+            self.form.versionMessage.clear()
+            self.form.openVersionBtn.setEnabled(False)
+            self.form.detailsTabs.setVisible(False)
         else:
-            self.form.versionsComboBox.setModel(model)
-            self.form.versionsComboBox.setCurrentIndex(model.getCurrentIndex())
-            self.form.versionsComboBox.setVisible(True)
+            view.setModel(model)
+            # Message is the last column and takes the remaining width
+            if not self.prepareResizableColumns(view, "versionsHeaderState"):
+                for column in (
+                    OndselVersionModel.COL_DATE,
+                    OndselVersionModel.COL_AUTHOR,
+                    OndselVersionModel.COL_STATUS,
+                ):
+                    view.resizeColumnToContents(column)
+            view.selectionModel().currentRowChanged.connect(
+                self.versionSelectionChanged
+            )
+            self.form.detailsTabs.setVisible(True)
+            self.selectVersionRow(model.getCurrentIndex())
+
+    def selectVersionRow(self, row):
+        view = self.form.versionsView
+        model = view.model()
+        if model is None or not (0 <= row < model.rowCount()):
+            return
+        index = model.index(row, 0)
+        # A selection made by the code (not by the user) keeps showing the
+        # thumbnail of the file itself
+        self.programmaticVersionSelection = True
+        try:
+            view.setCurrentIndex(index)
+            view.scrollTo(index)
+            # setCurrentIndex doesn't emit when the row is unchanged, so update
+            # the details explicitly
+            self.versionSelectionChanged(index, None)
+        finally:
+            self.programmaticVersionSelection = False
+
+    def versionSelectionChanged(self, current, previous=None):
+        model = self.form.versionsView.model()
+        if (
+            not isinstance(model, OndselVersionModel)
+            or current is None
+            or not current.isValid()
+        ):
+            self.form.versionMessage.clear()
+            self.form.openVersionBtn.setEnabled(False)
+            return
+
+        version = model.data(model.index(current.row(), 0), QtCore.Qt.UserRole)
+        date = html.escape(model.versionDate(version))
+        author = html.escape(model.versionAuthor(version))
+        status = html.escape(model.versionStatus(version))
+        message = model.versionMessage(version) or "(no message)"
+        message = html.escape(message).replace("\n", "<br>")
+
+        header = f"<b>{date}</b>"
+        if author:
+            header += f" &nbsp;·&nbsp; {author}"
+        if status:
+            header += f" &nbsp;·&nbsp; <i>{status}</i>"
+        self.form.versionMessage.setHtml(f"<p>{header}</p><p>{message}</p>")
+
+        # Opening the version that is already on disk does nothing
+        self.form.openVersionBtn.setEnabled(not model.isOnDisk(version))
+
+        if not getattr(self, "programmaticVersionSelection", False):
+            self.showVersionThumbnail(model, version)
+
+    # ####
+    # Version thumbnails
+    # ####
+
+    def versionThumbnailCachePath(self, version_id):
+        wsm = self.currentWorkspaceModel
+        if wsm is None:
+            return None
+        cache_dir = Utils.joinPath(wsm.getFullPath(), ".thumbnails/versions")
+        return Utils.joinPath(cache_dir, f"{version_id}.png")
+
+    def showVersionThumbnail(self, model, version):
+        """Show the thumbnail of the version the user selected."""
+        version_id = version["_id"]
+        self.thumbnailVersionId = version_id
+        date = model.versionDate(version)
+        self.form.thumbnail_label.setToolTip(
+            f"Preview of the version of {date}\n"
+            "Drag up or down to resize the preview. Double-click to enlarge."
+        )
+
+        # 1. The version on disk: the thumbnail of the local file
+        if model.isOnDisk(version):
+            self.updateThumbnail(model.fileItem)
+            return
+
+        # 2. Thumbnails of server versions never change, so they are cached
+        cache_path = self.versionThumbnailCachePath(version_id)
+        if cache_path and os.path.isfile(cache_path):
+            pixmap = QPixmap(cache_path)
+            if not pixmap.isNull():
+                self.setThumbnail(pixmap)
+                return
+
+        # 3. Load it in the background, meanwhile show a loading state
+        base = getattr(self, "realThumbnailPixmap", None)
+        self.setThumbnail(self.loadingPixmap(base), overlay=True)
+        is_fcstd = Utils.is_freecad_document(model.fileItem.name)
+        self.versionThumbnailLoader.load(self.api, version, is_fcstd)
+
+    def versionThumbnailLoaded(self, version_id, data):
+        pixmap = QPixmap()
+        if data:
+            pixmap.loadFromData(data)
+        if not pixmap.isNull():
+            cache_path = self.versionThumbnailCachePath(version_id)
+            if cache_path:
+                try:
+                    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                    with open(cache_path, "wb") as f:
+                        f.write(data)
+                except OSError as e:
+                    logger.debug(f"Could not cache the version thumbnail: {e}")
+        # The user may have selected another version in the meantime
+        if version_id != getattr(self, "thumbnailVersionId", None):
+            return
+        if pixmap.isNull():
+            self.setThumbnail(self.unavailablePixmap(), overlay=True)
+        else:
+            self.setThumbnail(pixmap)
+
+    def loadingPixmap(self, base):
+        return self.overlayPixmap(base, "Loading preview\u2026")
+
+    def unavailablePixmap(self):
+        return self.overlayPixmap(
+            self.get_default_pixmap(), "No preview for this version"
+        )
+
+    def overlayPixmap(self, base, text):
+        """A dimmed copy of a pixmap with a centered text."""
+        if base is None or base.isNull():
+            base = self.get_default_pixmap()
+        # work at a decent size so the text stays readable when scaled
+        side = 256
+        result = base.scaled(
+            side, side, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation
+        )
+        painter = QtGui.QPainter(result)
+        painter.fillRect(result.rect(), QtGui.QColor(0, 0, 0, 140))
+        painter.setPen(QtGui.QColor(235, 235, 235))
+        font = painter.font()
+        font.setPointSizeF(max(font.pointSizeF(), 9) * 1.3)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(
+            result.rect().adjusted(8, 8, -8, -8),
+            QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap,
+            text,
+        )
+        painter.end()
+        return result
+
+    def openSelectedVersion(self):
+        index = self.form.versionsView.currentIndex()
+        if index.isValid():
+            self.versionClicked(index.row())
+
+    def updateFileStatusLabel(self, file_item):
+        """Show the sync status and modified date under the file name."""
+        wsm = self.currentWorkspaceModel
+        status = wsm.fileStatus(file_item) if wsm and file_item else ""
+        color = status.color() if isinstance(status, FileStatus) else None
+        self.setStatusBadge(
+            str(status) if status else "",
+            color or muted_color(self.form.fileStatusLabel),
+        )
+        modified = ""
+        if file_item is not None and not file_item.is_folder:
+            modified = format_timestamp_ms(file_item.updatedAt)
+        self.form.fileStatusLabel.setText(f"Modified {modified}" if modified else "")
+        self.updateSyncAction(file_item)
+
+    def updateSyncAction(self, file_item):
+        """Show the upload/download button and hint that fit the file status."""
+        wsm = self.currentWorkspaceModel
+        status = wsm.fileStatus(file_item) if wsm and file_item else ""
+        action = SYNC_ACTIONS.get(status) if isinstance(status, FileStatus) else None
+        if action is None or not self.is_connected():
+            self.form.syncBtn.setVisible(False)
+            self.form.fileHintLabel.setVisible(False)
+            return
+        text, _, hint = action
+        self.form.syncBtn.setText(text)
+        self.form.syncBtn.setToolTip(hint)
+        self.form.syncBtn.setVisible(True)
+        self.form.fileHintLabel.setText(hint)
+        self.form.fileHintLabel.setVisible(True)
+
+    def syncCurrentFile(self):
+        """Upload or download the file shown in the details, then show its
+        new state."""
+        file_item = getattr(self, "currentDetailsFileItem", None)
+        wsm = self.currentWorkspaceModel
+        if file_item is None or wsm is None:
+            return
+        action = SYNC_ACTIONS.get(wsm.fileStatus(file_item))
+        if action is None:
+            return
+        kind = action[1]
+
+        def trySync():
+            if kind == "upload":
+                self.upload(None, file_item)
+            else:
+                self.downloadFileFileItem(file_item)
+
+        with wait_cursor():
+            self.handle_api_call(trySync, "Synchronizing the file with Lens failed.")
+        self.reselectFile(file_item.name)
+
+    def reselectFile(self, name):
+        """Select a file by name again (the model is rebuilt on refresh) and
+        show its details."""
+        wsm = self.currentWorkspaceModel
+        if wsm is None:
+            return
+        for row, item in enumerate(wsm.files):
+            if item.name == name:
+                index = wsm.index(row, 0)
+                view = self.activeFileView()
+                view.setCurrentIndex(index)
+                view.scrollTo(index)
+                self.fileListClicked(index)
+                return
+
+    def setStatusBadge(self, text, color):
+        badge = self.form.fileStatusBadge
+        badge.setText(text)
+        badge.setStyleSheet(badge_style(color))
+        badge.setVisible(bool(text))
+
+    # ####
+    # Workspace layout (resizable split view)
+    # ####
+
+    def setupWorkspaceLayout(self):
+        """Fonts, initial sizes and remembered sizes of the split view."""
+        self.createOpenVersionButton()
+        # Style sheets (not setFont) so FreeCAD's theme doesn't override them
+        self.form.fileNameLabel.setStyleSheet("font-size: 14pt; font-weight: 600;")
+        muted = muted_color(self.form.fileStatusLabel).name()
+        self.form.fileStatusLabel.setStyleSheet(f"color: {muted};")
+        self.form.detailsPlaceholder.setStyleSheet(
+            f"color: {muted}; font-size: 11pt;"
+        )
+        self.form.thumbnail_label.setStyleSheet(THUMBNAIL_STYLE)
+        self.form.thumbnail_label.setCursor(QtCore.Qt.SizeVerCursor)
+        self.thumbnailDrag = None
+        self.thumbnailVersionId = None
+        self.programmaticVersionSelection = False
+        self.versionThumbnailLoader = VersionThumbnailLoader(self)
+        self.versionThumbnailLoader.loaded.connect(self.versionThumbnailLoaded)
+        self.thumbnailEventFilter = EventHandlerFilter(self.thumbnailEvent, self)
+        self.form.thumbnail_label.installEventFilter(self.thumbnailEventFilter)
+        self.form.fileStatusBadge.setVisible(False)
+        self.form.syncBtn.setStyleSheet(PRIMARY_BUTTON_STYLE)
+        self.form.syncBtn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.form.syncBtn.setVisible(False)
+        self.form.syncBtn.clicked.connect(self.syncCurrentFile)
+        self.form.fileHintLabel.setStyleSheet(f"color: {muted};")
+        self.form.fileHintLabel.setVisible(False)
+        self.currentDetailsFileItem = None
+        self.setupFileViews()
+        self.form.fileHeaderLayout.setContentsMargins(0, 4, 0, 4)
+
+        # Thumbnail follows the size of its pane
+        self.form.fileHeaderLayout.setAlignment(
+            self.form.thumbnail_label, QtCore.Qt.AlignTop
+        )
+        self.thumbnailResizeWatcher = ResizeWatcher(self.rescaleThumbnail, self)
+        self.form.fileHeader.installEventFilter(self.thumbnailResizeWatcher)
+
+        self.form.workspaceSplitter.setStretchFactor(0, 2)
+        self.form.workspaceSplitter.setStretchFactor(1, 3)
+        self.form.detailsSplitter.setStretchFactor(0, 0)
+        self.form.detailsSplitter.setStretchFactor(1, 1)
+        self.form.detailsSplitter.setSizes([260, 600])
+        self.form.versionsSplitter.setStretchFactor(0, 3)
+        self.form.versionsSplitter.setStretchFactor(1, 1)
+
+        # Remember column widths when the user drags a column border
+        for view, key in (
+            (self.form.fileList, "fileListColumnsState"),
+            (self.form.versionsView, "versionsHeaderState"),
+        ):
+            view.header().sectionResized.connect(
+                lambda *args, view=view, key=key: self.saveHeaderState(view, key)
+            )
+
+        self.fileSortColumn = p.GetInt("fileListSortColumn", WorkspaceModel.COL_NAME)
+        # stored as 0 = ascending, 1 = descending (works for PySide2 and 6 enums)
+        self.fileSortOrder = (
+            QtCore.Qt.DescendingOrder
+            if p.GetInt("fileListSortOrder", 0) == 1
+            else QtCore.Qt.AscendingOrder
+        )
+        self.form.fileList.header().sortIndicatorChanged.connect(
+            self.fileListSortChanged
+        )
+
+        for splitter, key in self.layoutSplitters():
+            splitter.setHandleWidth(SPLITTER_HANDLE_WIDTH)
+            splitter.setStyleSheet(SPLITTER_STYLE)
+            for i in range(1, splitter.count()):
+                splitter.handle(i).setToolTip("Drag to resize")
+            self.restoreSplitterState(splitter, key)
+            splitter.splitterMoved.connect(
+                lambda pos, idx, splitter=splitter, key=key: self.saveSplitterState(
+                    splitter, key
+                )
+            )
+
+        self.form.detailsTabs.setVisible(False)
+        self.form.openVersionBtn.setEnabled(False)
+
+    def setupFileViews(self):
+        """List view (table with small thumbnails) and thumbnail grid view."""
+        self.fileThumbnails = FileThumbnailProvider(self)
+        self.fileThumbnails.updated.connect(self.fileThumbnailsUpdated)
+
+        self.fileListRowDelegate = FileListRowDelegate(self.form.fileList)
+        self.form.fileList.setItemDelegate(self.fileListRowDelegate)
+
+        grid = self.form.fileGrid
+        self.fileGridDelegate = FileGridDelegate(grid)
+        grid.setItemDelegate(self.fileGridDelegate)
+        grid.setMouseTracking(True)  # hover highlight on the cards
+
+        # restore the remembered thumbnail sizes of both views
+        for mode in (FILE_VIEW_LIST, FILE_VIEW_GRID):
+            self.applyThumbnailSize(mode, self.thumbnailSize(mode))
+        slider = self.form.thumbSizeSlider
+        slider.setSingleStep(4)
+        slider.setPageStep(16)
+        slider.setCursor(QtCore.Qt.PointingHandCursor)
+        slider.valueChanged.connect(self.thumbnailSliderChanged)
+
+        color = self.form.listViewBtn.palette().color(QtGui.QPalette.ButtonText)
+        self.form.listViewBtn.setIcon(make_view_icon(FILE_VIEW_LIST, color))
+        self.form.gridViewBtn.setIcon(make_view_icon(FILE_VIEW_GRID, color))
+        for button in (self.form.listViewBtn, self.form.gridViewBtn):
+            button.setIconSize(QtCore.QSize(18, 18))
+            button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.fileViewButtons = QtWidgets.QButtonGroup(self)
+        self.fileViewButtons.setExclusive(True)
+        self.fileViewButtons.addButton(self.form.listViewBtn)
+        self.fileViewButtons.addButton(self.form.gridViewBtn)
+        self.form.listViewBtn.clicked.connect(
+            lambda: self.setFileViewMode(FILE_VIEW_LIST)
+        )
+        self.form.gridViewBtn.clicked.connect(
+            lambda: self.setFileViewMode(FILE_VIEW_GRID)
+        )
+        self.setFileViewMode(p.GetString("fileViewMode", FILE_VIEW_LIST))
+
+    def setFileViewMode(self, mode):
+        """Switch between the list and the thumbnail grid, keeping the
+        selected file."""
+        if mode not in (FILE_VIEW_LIST, FILE_VIEW_GRID):
+            mode = FILE_VIEW_LIST
+        previous = self.activeFileView()
+        new = self.form.fileGrid if mode == FILE_VIEW_GRID else self.form.fileList
+        current = previous.currentIndex()
+        self.form.fileViews.setCurrentWidget(new)
+        if new is not previous and current.isValid() and new.model() is not None:
+            index = new.model().index(current.row(), 0)
+            new.setCurrentIndex(index)
+            new.scrollTo(index)
+        self.form.listViewBtn.setChecked(mode == FILE_VIEW_LIST)
+        self.form.gridViewBtn.setChecked(mode == FILE_VIEW_GRID)
+        p.SetString("fileViewMode", mode)
+
+        # the slider controls the thumbnails of the view that is shown
+        minimum, _, maximum = THUMB_SIZES[mode]
+        slider = self.form.thumbSizeSlider
+        slider.blockSignals(True)
+        slider.setRange(minimum, maximum)
+        slider.setValue(self.thumbnailSize(mode))
+        slider.blockSignals(False)
+
+    def currentFileViewMode(self):
+        if self.activeFileView() is self.form.fileGrid:
+            return FILE_VIEW_GRID
+        return FILE_VIEW_LIST
+
+    def thumbnailSize(self, mode):
+        minimum, default, maximum = THUMB_SIZES[mode]
+        size = p.GetInt(f"{mode}ThumbnailSize", default)
+        return max(minimum, min(size, maximum))
+
+    def thumbnailSliderChanged(self, value):
+        mode = self.currentFileViewMode()
+        p.SetInt(f"{mode}ThumbnailSize", value)
+        self.applyThumbnailSize(mode, value)
+
+    def applyThumbnailSize(self, mode, size):
+        if mode == FILE_VIEW_GRID:
+            grid = self.form.fileGrid
+            self.fileGridDelegate.setIconSize(size)
+            grid.setIconSize(QtCore.QSize(size, size))
+            grid.setGridSize(self.fileGridDelegate.CELL)
+        else:
+            self.form.fileList.setIconSize(QtCore.QSize(size, size))
+        self.form.thumbSizeSlider.setToolTip(f"Thumbnail size: {size} px")
+
+    def activeFileView(self):
+        """The file view (list or grid) that is shown."""
+        return self.form.fileViews.currentWidget()
+
+    def fileThumbnailsUpdated(self):
+        """New thumbnails were loaded: repaint the file views."""
+        self.form.fileList.viewport().update()
+        self.form.fileGrid.viewport().update()
+
+    def createOpenVersionButton(self):
+        """'Open selected version' sits in the corner of the tab bar, so the
+        message box can reach the bottom, level with the file list."""
+        tabs = self.form.detailsTabs
+        button = QtWidgets.QPushButton("Open selected version", tabs)
+        button.setToolTip(
+            "Download the selected version and open it (same as double-clicking it)"
+        )
+        button.clicked.connect(self.openSelectedVersion)
+        self.form.openVersionBtn = button
+        tabs.setCornerWidget(button, QtCore.Qt.TopRightCorner)
+        # only meaningful on the Versions tab
+        tabs.currentChanged.connect(
+            lambda index: button.setVisible(
+                tabs.widget(index) is self.form.versionsTab
+            )
+        )
+        button.setVisible(tabs.currentWidget() is self.form.versionsTab)
+
+    def layoutSplitters(self):
+        return [
+            (self.form.workspaceSplitter, "workspaceSplitterState"),
+            (self.form.detailsSplitter, "detailsSplitterState"),
+            (self.form.versionsSplitter, "versionsSplitterState"),
+        ]
+
+    def saveHeaderState(self, view, key):
+        if view.model() is None or view.header().count() == 0:
+            return
+        state = view.header().saveState().toBase64().data().decode("ascii")
+        p.SetString(key, state)
+
+    def prepareResizableColumns(self, view, key):
+        """Make all column borders draggable, with the last column filling the
+        remaining width.  Restores the user's widths; returns False if there
+        were none saved yet (so the caller can set initial widths)."""
+        header = view.header()
+        header.setSectionsMovable(False)
+        header.setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
+        header.setStretchLastSection(True)
+        header.setMinimumSectionSize(50)
+        state = p.GetString(key, "")
+        if state:
+            return header.restoreState(QByteArray.fromBase64(state.encode("ascii")))
+        return False
+
+    def saveSplitterState(self, splitter, key):
+        state = splitter.saveState().toBase64().data().decode("ascii")
+        p.SetString(key, state)
+
+    def restoreSplitterState(self, splitter, key):
+        state = p.GetString(key, "")
+        if state:
+            splitter.restoreState(QByteArray.fromBase64(state.encode("ascii")))
+
+    def ensureDetailsPaneShown(self):
+        """Show the right-hand pane, keeping the size the user gave it."""
+        if self.form.fileDetails.isHidden():
+            self.form.fileDetails.setVisible(True)
+            self.restoreSplitterState(
+                self.form.workspaceSplitter, "workspaceSplitterState"
+            )
+
+    def showFileDetailsPanel(self):
+        """Show the details of the selected file."""
+        self.ensureDetailsPaneShown()
+        self.form.detailsPlaceholder.setVisible(False)
+        self.form.detailsSplitter.setVisible(True)
+        self.form.thumbnail_label.show()
+        self.form.fileNameLabel.show()
+
+    def showDetailsPlaceholder(self, message=DETAILS_PLACEHOLDER):
+        """Keep the details pane in place (no jumping layout), with a hint."""
+        self.ensureDetailsPaneShown()
+        self.form.detailsSplitter.setVisible(False)
+        self.form.detailsPlaceholder.setText(message)
+        self.form.detailsPlaceholder.setVisible(True)
+
+    def configureFileListColumns(self):
+        view = self.form.fileList
+        if not self.prepareResizableColumns(view, "fileListColumnsState"):
+            metrics = view.fontMetrics()
+            view.resizeColumnToContents(WorkspaceModel.COL_NAME)
+            view.setColumnWidth(
+                WorkspaceModel.COL_NAME,
+                min(max(view.columnWidth(WorkspaceModel.COL_NAME) + 24, 260), 480),
+            )
+            view.setColumnWidth(
+                WorkspaceModel.COL_STATUS,
+                metrics.horizontalAdvance("Local copy newer") + 28,
+            )
+        view.sortByColumn(self.fileSortColumn, self.fileSortOrder)
+
+    def fileListSortChanged(self, column, order):
+        self.fileSortColumn = column
+        self.fileSortOrder = order
+        p.SetInt("fileListSortColumn", column)
+        p.SetInt("fileListSortOrder", 1 if order == QtCore.Qt.DescendingOrder else 0)
 
     # workspace add and delete is preferred to do in the Dashboard
     # def showWorkspaceContextMenu(self, pos):
@@ -1855,7 +2777,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
     def deleteEmptyDir(self, fileItem, index):
         # throws an APICLientException
         result = QtGui.QMessageBox.question(
-            self.form.fileList,
+            self.activeFileView(),
             "Delete Directory",
             f"Are you sure you want to delete directory <b>{fileItem.name}</b>?",
             QtGui.QMessageBox.Yes | QtGui.QMessageBox.No,
@@ -1880,7 +2802,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
     def confirmDelete(self, fileName, where, additionalInfo=""):
         return QtGui.QMessageBox.question(
-            self.form.fileList,
+            self.activeFileView(),
             "Delete File",
             "Are you sure you want to delete file "
             f"<b>{fileName}</b> from {where}?{additionalInfo}",
@@ -1936,7 +2858,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
             downloadAction.setEnabled(False)
             openOnlineAction.setEnabled(False)
 
-        action = menu.exec_(self.form.fileList.viewport().mapToGlobal(pos))
+        action = menu.exec_(self.activeFileView().viewport().mapToGlobal(pos))
 
         if action == deleteAction:
             self.deleteFile(file_item, index)
@@ -1971,10 +2893,10 @@ class WorkspaceView(QtWidgets.QScrollArea):
             # initial commit
             wsm.upload(fileName)
         wsm.refreshModel()
-        if self.form.versionsComboBox.isVisible():
-            model = self.form.versionsComboBox.model()
+        model = self.form.versionsView.model()
+        if isinstance(model, OndselVersionModel):
             model.refreshModel(fileItem)
-            self.form.versionsComboBox.setCurrentIndex(model.getCurrentIndex())
+            self.selectVersionRow(model.getCurrentIndex())
 
     def enterCommitMessage(self):
         dialog = EnterCommitMessageDialog()
@@ -2032,13 +2954,13 @@ class WorkspaceView(QtWidgets.QScrollArea):
         menu = QtGui.QMenu()
         deleteAction = menu.addAction("Delete Directory")
 
-        action = menu.exec_(self.form.fileList.viewport().mapToGlobal(pos))
+        action = menu.exec_(self.activeFileView().viewport().mapToGlobal(pos))
         if action == deleteAction:
             self.deleteDirectory(fileItem, index)
 
     def showFileContextMenu(self, pos):
-        index = self.form.fileList.indexAt(pos)
-        file_item = self.currentWorkspaceModel.data(index)
+        index = self.activeFileView().indexAt(pos)
+        file_item = self.currentWorkspaceModel.data(index, WorkspaceModel.FileItemRole)
         if file_item is None:
             return
 
@@ -2223,9 +3145,8 @@ class WorkspaceView(QtWidgets.QScrollArea):
         url = Utils.env.about_url
 
         if not modelId:
-            comboBox = self.form.versionsComboBox
-            versionModel = comboBox.model()
-            modelId = versionModel.model_id
+            versionModel = self.form.versionsView.model()
+            modelId = getattr(versionModel, "model_id", None)
 
         logger.debug(f"modelId: {modelId}")
         if modelId is not None:
@@ -2234,8 +3155,9 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.open_url(url)
 
     def makeActive(self):
-        comboBox = self.form.versionsComboBox
-        versionModel = comboBox.model()
+        versionModel = self.form.versionsView.model()
+        if not isinstance(versionModel, OndselVersionModel):
+            return
         fileItem = versionModel.fileItem
         fileId = fileItem.serverFileDict["_id"]
         versionId = versionModel.getCurrentVersionId()
@@ -2247,8 +3169,9 @@ class WorkspaceView(QtWidgets.QScrollArea):
             wsm.refreshModel()
             newFileItem = wsm.getFileItemFileId(fileItem.serverFileDict["_id"])
             versionModel.refreshModel(newFileItem)
-            comboBox.setCurrentIndex(versionModel.getCurrentIndex())
+            self.selectVersionRow(versionModel.getCurrentIndex())
             self.form.makeActiveBtn.setVisible(versionModel.canBeMadeActive())
+            self.updateFileStatusLabel(newFileItem)
 
         with wait_cursor():
             self.handle_api_call(trySetVersion, "Setting active version failed.")

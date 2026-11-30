@@ -3,16 +3,17 @@
 # SPDX-License-Identifier: LGPL-2.0-or-later
 
 from PySide.QtCore import (
-    QAbstractListModel,
+    QAbstractTableModel,
     Qt,
     QModelIndex,
     Signal,
     QFileSystemWatcher,
     QThread,
 )
-from PySide.QtGui import QPixmap
+from PySide.QtGui import QPixmap, QIcon, QColor
 import Utils
 import os
+import datetime
 import shutil
 import uuid
 import requests
@@ -63,10 +64,30 @@ class FileStatus(Enum):
         elif self == FileStatus.SYNCED:
             return "Synced"
         elif self == FileStatus.UNTRACKED:
-            return "Untracked"
+            return "Not on Lens"
         else:
             logger.error(f"Unknown file status: {self}")
             return "Unknown"
+
+    def color(self):
+        """Color used to show this status in the UI."""
+        return STATUS_COLORS.get(self)
+
+
+STATUS_COLORS = {
+    FileStatus.SYNCED: QColor("#4caf50"),
+    FileStatus.SERVER_COPY_OUTDATED: QColor("#ff9800"),
+    FileStatus.LOCAL_COPY_OUTDATED: QColor("#42a5f5"),
+    FileStatus.SERVER_ONLY: QColor("#9e9e9e"),
+    FileStatus.UNTRACKED: QColor("#b36ae2"),  # stands out: not backed up on Lens
+}
+
+
+def format_timestamp_ms(ms):
+    """Format a timestamp in milliseconds as local 'YYYY-MM-DD HH:MM'."""
+    if not isinstance(ms, (int, float)) or ms <= 0:
+        return ""
+    return datetime.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M")
 
 
 class TokenRefreshThread(QThread):
@@ -78,13 +99,30 @@ class TokenRefreshThread(QThread):
             self.sleep(600)
 
 
-class WorkspaceModel(QAbstractListModel):
+class WorkspaceModel(QAbstractTableModel):
     NameRole = Qt.UserRole + 1
     NameAndIsFolderRole = Qt.UserRole + 2
     IdRole = Qt.UserRole + 3
     NameStatusAndIsFolderRole = Qt.UserRole + 4
     StatusRole = Qt.UserRole + 5
+    FileItemRole = Qt.UserRole + 6
     subPath = ""
+
+    # Columns of the file table
+    COL_NAME = 0
+    COL_STATUS = 1
+    COL_MODIFIED = 2
+    COLUMN_TITLES = ["Name", "Status", "Modified"]
+
+    # Current sort, set by the view through sort()
+    sortColumn = COL_NAME
+    sortOrder = Qt.AscendingOrder
+
+    # Set by the view: provides thumbnail icons (file_thumbnails.py)
+    thumbnailProvider = None
+
+    # Whether the last refresh could compare the files with the server
+    serverAvailable = False
 
     def __init__(self, workspaceDict, **kwargs):
         parent = kwargs.get("parent", None)
@@ -173,28 +211,88 @@ class WorkspaceModel(QAbstractListModel):
                     local_files.append(file_item)
         return local_dirs, local_files
 
-    def rowCount(self, parent=None):
+    def rowCount(self, parent=QModelIndex()):
+        if parent is not None and parent.isValid():
+            return 0
         return len(self.files)
+
+    def columnCount(self, parent=QModelIndex()):
+        if parent is not None and parent.isValid():
+            return 0
+        return len(self.COLUMN_TITLES)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if (
+            orientation == Qt.Horizontal
+            and role == Qt.DisplayRole
+            and 0 <= section < len(self.COLUMN_TITLES)
+        ):
+            return self.COLUMN_TITLES[section]
+        return None
+
+    def fileStatus(self, file_item):
+        """The status shown for a file item ('' if there is none)."""
+        return ""
+
+    def fileId(self, file_item):
+        return 0
 
     def data(self, index, role=Qt.DisplayRole):
         # logger.debug("WorkspaceModel.data()")
         if not index.isValid():
             return None
         file_item = self.files[index.row()]
+        status = self.fileStatus(file_item)
+        column = index.column()
 
-        if role == Qt.DisplayRole:
+        if role == self.FileItemRole:
             return file_item
+        elif role == Qt.DisplayRole:
+            if column == self.COL_NAME:
+                return file_item.name
+            elif column == self.COL_STATUS:
+                return str(status) if status else ""
+            elif column == self.COL_MODIFIED:
+                return "" if file_item.is_folder else format_timestamp_ms(
+                    file_item.updatedAt
+                )
+        elif role == Qt.DecorationRole and column == self.COL_NAME:
+            if file_item.is_folder:
+                return QIcon(":/icons/folder.svg")
+            if self.thumbnailProvider is not None:
+                icon = self.thumbnailProvider.icon(file_item, self.getFullPath())
+                if icon is not None:
+                    return icon
+            return QIcon(":/icons/document-new.svg")
+        elif role == Qt.ForegroundRole and column == self.COL_STATUS:
+            if isinstance(status, FileStatus):
+                return status.color()
+        elif role == Qt.ToolTipRole:
+            tip = file_item.name
+            if status:
+                tip += f"\n{status}"
+            return tip
         elif role == self.NameRole:
             return file_item.name
         elif role == self.NameAndIsFolderRole:
             return file_item.name, file_item.is_folder
         elif role == self.IdRole:
-            return 0
+            return self.fileId(file_item)
         elif role == self.StatusRole:
-            return ""
+            return status
         elif role == self.NameStatusAndIsFolderRole:
-            return file_item.name, None, file_item.is_folder
+            return file_item.name, status if status else None, file_item.is_folder
         return None
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        """Called by the view when a column header is clicked."""
+        self.sortColumn = column
+        self.sortOrder = order
+        self.beginResetModel()
+        dirs = [fi for fi in self.files if fi.is_folder]
+        files = [fi for fi in self.files if not fi.is_folder]
+        self.files = self.sortFiles(dirs, files)
+        self.endResetModel()
 
     def getWorkspacePath(self):
         """Returns the path of the workspace including subpath"""
@@ -283,8 +381,23 @@ class WorkspaceModel(QAbstractListModel):
         """
         self._delete(index, os.remove, os.path.isfile, "file", refresh)
 
-    def sortFiles(self, dirs, files, key=lambda fileItem: fileItem.name):
-        return sorted(dirs, key=key) + sorted(files, key=key)
+    def sortKey(self, file_item):
+        if self.sortColumn == self.COL_STATUS:
+            return (str(self.fileStatus(file_item)), file_item.name.lower())
+        elif self.sortColumn == self.COL_MODIFIED:
+            updated = file_item.updatedAt
+            return (updated if isinstance(updated, (int, float)) else 0,)
+        return (file_item.name.lower(),)
+
+    def sortFiles(self, dirs, files, key=None):
+        """Folders always come first, then files, each sorted by the
+        current sort column and order."""
+        if key is None:
+            key = self.sortKey
+        reverse = self.sortOrder == Qt.DescendingOrder
+        return sorted(dirs, key=key, reverse=reverse) + sorted(
+            files, key=key, reverse=reverse
+        )
 
     def getFileNames(self):
         """
@@ -433,8 +546,11 @@ class ServerWorkspaceModel(WorkspaceModel):
 
         api_result = fancy_handle(tryGetServerInfo)
         if api_result != APICallResult.OK:
+            # offline: we only know the local files, not what is on the server
+            self.serverAvailable = False
             super().refreshModel()
             return
+        self.serverAvailable = True
 
         def updateDirFound(serverFileItem, localFileItem):
             pass
@@ -479,25 +595,19 @@ class ServerWorkspaceModel(WorkspaceModel):
         # if firstCall:
         #     self.uploadUntrackedFiles()
 
-    def data(self, index, role=Qt.DisplayRole):
-        if not index.isValid():
-            return None
-        file_item = self.files[index.row()]
-        status = file_item.status if file_item.serverFileDict else ""
+    def fileStatus(self, file_item):
+        if file_item.is_folder:
+            return ""
+        if file_item.serverFileDict:
+            return file_item.status
+        # A local file the server doesn't know about: only certain when we could
+        # actually check with the server
+        if file_item.status == FileStatus.UNTRACKED and self.serverAvailable:
+            return file_item.status
+        return ""
 
-        if role == Qt.DisplayRole:
-            return file_item
-        elif role == self.NameRole:
-            return file_item.name
-        elif role == self.NameAndIsFolderRole:
-            return file_item.name, file_item.is_folder
-        elif role == self.IdRole:
-            return file_item.serverFileDict["_id"]
-        elif role == self.StatusRole:
-            return status
-        elif role == self.NameStatusAndIsFolderRole:
-            return file_item.name, status, file_item.is_folder
-        return None
+    def fileId(self, file_item):
+        return file_item.serverFileDict["_id"]
 
     def getServerThumbnail(self, fileId):
         for file_item in self.files:
@@ -522,7 +632,14 @@ class ServerWorkspaceModel(WorkspaceModel):
                     left = diff // 2
                     pixmap = pixmap.copy(left, 0, size, size)
 
-                    pixmap = pixmap.scaled(128, 128, Qt.AspectRatioMode.KeepAspectRatio)
+                    # Keep a decent resolution, the UI scales it down to fit.
+                    if size > 512:
+                        pixmap = pixmap.scaled(
+                            512,
+                            512,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
                     return pixmap
                 except requests.exceptions.RequestException:
                     pass  # no thumbnail online.

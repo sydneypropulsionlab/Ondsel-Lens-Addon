@@ -2,7 +2,8 @@
 #
 # SPDX-License-Identifier: LGPL-2.0-or-later
 
-from PySide.QtCore import Qt, QAbstractListModel, QModelIndex, QFileSystemWatcher
+from PySide.QtCore import Qt, QAbstractTableModel, QModelIndex, QFileSystemWatcher
+from PySide.QtGui import QColor, QFont
 from tzlocal import get_localzone
 import datetime
 import os
@@ -17,10 +18,26 @@ logger = Utils.getLogger(__name__)
 CONVERT_TO_LOCAL_TZ = True
 
 
-class VersionModel(QAbstractListModel):
+class VersionModel(QAbstractTableModel):
+    COLUMN_TITLES = ["Version"]
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.versions = []
+
+    def columnCount(self, parent=QModelIndex()):
+        if parent is not None and parent.isValid():
+            return 0
+        return len(self.COLUMN_TITLES)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if (
+            orientation == Qt.Horizontal
+            and role == Qt.DisplayRole
+            and 0 <= section < len(self.COLUMN_TITLES)
+        ):
+            return self.COLUMN_TITLES[section]
+        return None
 
     @staticmethod
     def getVersionDateTime(version):
@@ -92,6 +109,8 @@ class VersionModel(QAbstractListModel):
         pass  # Implemented in subclasses
 
     def rowCount(self, index=QModelIndex()):
+        if index is not None and index.isValid():
+            return 0
         return len(self.versions)
 
 
@@ -216,6 +235,16 @@ class LocalVersionModel(VersionModel):
 
 
 class OndselVersionModel(VersionModel):
+    # Message is last so it takes up the remaining width of the table
+    COL_DATE = 0
+    COL_AUTHOR = 1
+    COL_STATUS = 2
+    COL_MESSAGE = 3
+    COLUMN_TITLES = ["Date", "Author", "Status", "Message"]
+
+    COLOR_ACTIVE = QColor("#4caf50")
+    COLOR_ON_DISK = QColor("#42a5f5")
+
     def __init__(self, model_id, apiClient, fileItem, parent=None):
         super().__init__(parent)
         self.model_id = model_id
@@ -306,21 +335,62 @@ class OndselVersionModel(VersionModel):
         "Get the file id of the versions"
         return self.fileItem.serverFileDict["_id"]
 
-    def data(self, index, role):
+    # Helpers to describe a version, also used by the details panel
+
+    def versionDate(self, version):
+        return self.convertTime(version["createdAt"] // 1000)
+
+    def versionAuthor(self, version):
+        return self.namesUsers.get(version.get("userId"), "")
+
+    def versionMessage(self, version):
+        return (version.get("message") or "").strip()
+
+    def isActive(self, version):
+        return version["_id"] == self.currentVersionId
+
+    def isOnDisk(self, version):
+        return version["_id"] == self.onDiskVersionId
+
+    def versionStatus(self, version):
+        labels = []
+        if self.isActive(version):
+            labels.append("Active")
+        if self.isOnDisk(version):
+            labels.append("On disk")
+        return " · ".join(labels)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
         row = index.row()
         version = self.versions[row]
+        column = index.column()
 
         if role == Qt.DisplayRole:
-            return (self.convertTime(version["createdAt"] // 1000)) + (
-                " ✔️" if version["_id"] == self.currentVersionId else ""
-            )
+            if column == self.COL_DATE:
+                return self.versionDate(version)
+            elif column == self.COL_AUTHOR:
+                return self.versionAuthor(version) or "—"
+            elif column == self.COL_MESSAGE:
+                # Only the first line, the full message is shown below the table
+                return self.versionMessage(version).split("\n", 1)[0]
+            elif column == self.COL_STATUS:
+                return self.versionStatus(version)
         elif role == Qt.ToolTipRole:
-            nameUser = self.namesUsers.get(version["userId"])
-            if nameUser:
-                nameUser = f" - {nameUser}"
-            else:
-                nameUser = ""
-            return f"{version['message']}{nameUser}"
+            nameUser = self.versionAuthor(version)
+            nameUser = f" - {nameUser}" if nameUser else ""
+            return f"{self.versionMessage(version)}{nameUser}"
+        elif role == Qt.ForegroundRole and column == self.COL_STATUS:
+            if self.isActive(version):
+                return self.COLOR_ACTIVE
+            if self.isOnDisk(version):
+                return self.COLOR_ON_DISK
+        elif role == Qt.FontRole and self.isOnDisk(version):
+            # The version that is currently on disk is shown in bold
+            font = QFont()
+            font.setBold(True)
+            return font
         elif role == Qt.UserRole:
             # Additional role for accessing the unique filename and the version Id
             return version
