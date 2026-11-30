@@ -56,6 +56,11 @@ from Workspace import (
     ServerWorkspaceModel,
     FileStatus,
     format_timestamp_ms,
+    count_local_files,
+    UPLOAD_NEW,
+    UPLOAD_CHANGED,
+    UPLOAD_SYNCED,
+    UPLOAD_SERVER_NEWER,
 )
 from markdown import markdown_to_html
 from views.admin_promotions_view import AdminPromotionsView
@@ -155,6 +160,14 @@ SYNC_ACTIONS = {
         "This file is on Lens but not downloaded to this computer yet.",
     ),
 }
+
+def plural(count, word):
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+class UploadCancelled(Exception):
+    pass
+
 
 # Primary (call to action) button
 PRIMARY_BUTTON_STYLE = """
@@ -1350,6 +1363,8 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.currentWorkspaceModel.thumbnailProvider = self.fileThumbnails
         self.form.fileList.setModel(self.currentWorkspaceModel)
         self.form.fileGrid.setModel(self.currentWorkspaceModel)
+        for view in (self.form.fileList, self.form.fileGrid):
+            view.selectionModel().selectionChanged.connect(self.fileSelectionChanged)
         self.configureFileListColumns()
         self.switch_view()
 
@@ -1895,20 +1910,29 @@ class WorkspaceView(QtWidgets.QScrollArea):
         # This function is also executed once in case of a double click. It is best to
         # do as little modifications to the state as possible.
         with wait_cursor():
-            file_item = self.currentWorkspaceModel.data(
-                index, WorkspaceModel.FileItemRole
-            )
+            selected = self.selectedFileItems()
+            if len(selected) > 1:
+                self.showSelectionPanel(selected)
+                return
+            if len(selected) == 1:
+                # with Ctrl+click the clicked item may just have been deselected
+                file_item = selected[0]
+            elif self.activeFileView().selectionModel() is not None:
+                self.showDetailsPlaceholder()
+                return
+            else:
+                file_item = self.currentWorkspaceModel.data(
+                    index, WorkspaceModel.FileItemRole
+                )
             fileName = file_item.name
             # self.currentModelId = None
-            if Utils.isOpenableByFreeCAD(file_item.getPath()):
+            if file_item.is_folder:
+                self.showSelectionPanel([file_item])
+            elif Utils.isOpenableByFreeCAD(file_item.getPath()):
                 if self.is_connected():
                     self.fileListClickedConnected(file_item)
                 else:
                     self.fileListClickedDisconnected(fileName)
-            elif file_item.is_folder:
-                self.hideFileDetails(
-                    f"{file_item.name}\n\nDouble-click to open this folder"
-                )
             else:
                 self.hideFileDetails(
                     f"{file_item.name}\n\nNo preview available for this file type"
@@ -2263,6 +2287,11 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.fileListRowDelegate = FileListRowDelegate(self.form.fileList)
         self.form.fileList.setItemDelegate(self.fileListRowDelegate)
 
+        # Ctrl/Shift+click to select several files or folders
+        for view in (self.form.fileList, self.form.fileGrid):
+            view.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.createSelectionPanel()
+
         grid = self.form.fileGrid
         self.fileGridDelegate = FileGridDelegate(grid)
         grid.setItemDelegate(self.fileGridDelegate)
@@ -2373,6 +2402,285 @@ class WorkspaceView(QtWidgets.QScrollArea):
         )
         button.setVisible(tabs.currentWidget() is self.form.versionsTab)
 
+    # ####
+    # Multiple selection / folders and uploading them
+    # ####
+
+    def selectedFileItems(self):
+        """The file items selected in the visible file view."""
+        wsm = self.currentWorkspaceModel
+        selection = self.activeFileView().selectionModel()
+        if wsm is None or selection is None:
+            return []
+        rows = sorted({index.row() for index in selection.selectedIndexes()})
+        return [wsm.files[row] for row in rows if row < len(wsm.files)]
+
+    def fileSelectionChanged(self, *args):
+        # A single selection is shown by the click handler
+        items = self.selectedFileItems()
+        if len(items) > 1:
+            self.showSelectionPanel(items)
+
+    def createSelectionPanel(self):
+        """Panel shown for several selected items or a folder."""
+        panel = QtWidgets.QWidget(self.form.fileDetails)
+        layout = QtWidgets.QVBoxLayout(panel)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(8)
+        muted = muted_color(self.form.fileStatusLabel).name()
+
+        self.selectionTitle = QtWidgets.QLabel(panel)
+        self.selectionTitle.setStyleSheet("font-size: 14pt; font-weight: 600;")
+        self.selectionTitle.setWordWrap(True)
+        self.selectionSummary = QtWidgets.QLabel(panel)
+        self.selectionSummary.setWordWrap(True)
+        self.selectionUploadBtn = QtWidgets.QPushButton(panel)
+        self.selectionUploadBtn.setStyleSheet(PRIMARY_BUTTON_STYLE)
+        self.selectionUploadBtn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.selectionUploadBtn.clicked.connect(
+            lambda: self.uploadItems(self.selectionItems)
+        )
+        self.selectionHint = QtWidgets.QLabel(panel)
+        self.selectionHint.setWordWrap(True)
+        self.selectionHint.setStyleSheet(f"color: {muted};")
+
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addWidget(self.selectionUploadBtn)
+        buttons.addStretch(1)
+        layout.addWidget(self.selectionTitle)
+        layout.addWidget(self.selectionSummary)
+        layout.addLayout(buttons)
+        layout.addWidget(self.selectionHint)
+        layout.addStretch(1)
+
+        self.form.fileDetailsLayout.insertWidget(1, panel)
+        panel.setVisible(False)
+        self.selectionPanel = panel
+        self.selectionItems = []
+
+    def hideSelectionPanel(self):
+        panel = getattr(self, "selectionPanel", None)
+        if panel is not None:
+            panel.setVisible(False)
+
+    def uploadCandidates(self, items):
+        """Selected items that may have something to upload."""
+        wsm = self.currentWorkspaceModel
+        result = []
+        for item in items:
+            if item.is_folder:
+                result.append(item)
+            elif wsm and wsm.fileStatus(item) in (
+                FileStatus.UNTRACKED,
+                FileStatus.SERVER_COPY_OUTDATED,
+            ):
+                result.append(item)
+        return result
+
+    def showSelectionPanel(self, items):
+        self.selectionItems = list(items)
+        self.currentDetailsFileItem = None
+        self.ensureDetailsPaneShown()
+        self.form.detailsSplitter.setVisible(False)
+        self.form.detailsPlaceholder.setVisible(False)
+        self.selectionPanel.setVisible(True)
+
+        wsm = self.currentWorkspaceModel
+        folders = [i for i in items if i.is_folder]
+        statuses = [wsm.fileStatus(i) for i in items if not i.is_folder]
+        parts = []
+        for status, text in (
+            (FileStatus.UNTRACKED, "not on Lens"),
+            (FileStatus.SERVER_COPY_OUTDATED, "with local changes"),
+            (FileStatus.LOCAL_COPY_OUTDATED, "newer on Lens"),
+            (FileStatus.SERVER_ONLY, "not downloaded"),
+            (FileStatus.SYNCED, "synced"),
+        ):
+            count = statuses.count(status)
+            if count:
+                color = status.color().name()
+                parts.append(f'<span style="color:{color}">{count} {text}</span>')
+        if folders:
+            inside = sum(
+                count_local_files(Utils.joinPath(wsm.getFullPath(), f.name))
+                for f in folders
+            )
+            parts.append(
+                f"{plural(len(folders), 'folder')} ({plural(inside, 'file')} inside)"
+            )
+        self.selectionSummary.setText(" &nbsp;·&nbsp; ".join(parts))
+
+        single_folder = len(items) == 1 and folders
+        self.selectionTitle.setText(
+            items[0].name if single_folder else f"{len(items)} items selected"
+        )
+        candidates = self.uploadCandidates(items)
+        connected = self.is_connected()
+        if single_folder:
+            self.selectionUploadBtn.setText("Upload folder to Lens")
+        else:
+            self.selectionUploadBtn.setText(
+                f"Upload {plural(len(candidates), 'item')} to Lens"
+            )
+        self.selectionUploadBtn.setVisible(bool(candidates) and connected)
+
+        hints = []
+        if not connected:
+            hints.append("Connect to Lens to upload.")
+        elif not candidates:
+            hints.append("Everything selected is already on Lens.")
+        else:
+            if folders:
+                hints.append(
+                    "Everything inside is uploaded, including sub folders; "
+                    "files that are already up to date are skipped."
+                )
+            hints.append(
+                "Files that are newer on Lens are skipped, so nothing on Lens is "
+                "overwritten. You are asked once for a commit message for files "
+                "with local changes."
+            )
+        if single_folder:
+            hints.append("Double-click the folder to open it.")
+        self.selectionHint.setText("\n\n".join(hints))
+
+    def uploadItems(self, items):
+        """Upload files and folders (recursively), with progress and a summary."""
+        wsm = self.currentWorkspaceModel
+        if wsm is None or not items:
+            return
+        files = [i for i in items if not i.is_folder]
+        folders = [i for i in items if i.is_folder]
+        total = len(files) + sum(
+            count_local_files(Utils.joinPath(wsm.getFullPath(), f.name))
+            for f in folders
+        )
+
+        progress = QtWidgets.QProgressDialog(
+            "Uploading to Lens\u2026", "Cancel", 0, max(total, 1), self
+        )
+        progress.setWindowTitle("Upload to Lens")
+        progress.setWindowModality(QtCore.Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        result = {
+            "new": [],
+            "updated": [],
+            "synced": 0,
+            "server newer": [],
+            "no message": [],
+            "failed": [],
+        }
+        commit = {"asked": False, "message": None}
+        start_path = wsm.subPath
+
+        def commit_message():
+            if not commit["asked"]:
+                commit["asked"] = True
+                commit["message"] = self.enterCommitMessage()
+            return commit["message"]
+
+        def upload_one(model, name, file_id, state):
+            if progress.wasCanceled():
+                raise UploadCancelled()
+            relative = os.path.relpath(
+                Utils.joinPath(model.subPath, name), start_path or "."
+            ).replace("\\", "/")
+            progress.setLabelText(f"Uploading {relative}")
+            QApplication.processEvents()
+            try:
+                if state == UPLOAD_NEW:
+                    model.upload(name)
+                    result["new"].append(relative)
+                elif state == UPLOAD_CHANGED:
+                    message = commit_message()
+                    if message:
+                        model.upload(name, file_id, message)
+                        result["updated"].append(relative)
+                    else:
+                        result["no message"].append(relative)
+                elif state == UPLOAD_SERVER_NEWER:
+                    result["server newer"].append(relative)
+                else:
+                    result["synced"] += 1
+            except Exception as e:  # one bad file must not stop the whole batch
+                logger.warn(f"Failed to upload {relative}: {e}")
+                result["failed"].append((relative, str(e)))
+            finally:
+                progress.setValue(min(progress.value() + 1, progress.maximum()))
+
+        state_of = {
+            FileStatus.UNTRACKED: UPLOAD_NEW,
+            FileStatus.SERVER_COPY_OUTDATED: UPLOAD_CHANGED,
+            FileStatus.LOCAL_COPY_OUTDATED: UPLOAD_SERVER_NEWER,
+        }
+        cancelled = False
+        try:
+            for item in files:
+                status = wsm.fileStatus(item)
+                file_id = (item.serverFileDict or {}).get("_id")
+                upload_one(wsm, item.name, file_id, state_of.get(status, UPLOAD_SYNCED))
+            for folder in folders:
+                try:
+                    wsm.uploadFolder(folder.name, upload_one)
+                except UploadCancelled:
+                    raise
+                except Exception as e:
+                    logger.warn(f"Failed to upload folder {folder.name}: {e}")
+                    result["failed"].append((folder.name + "/", str(e)))
+        except UploadCancelled:
+            cancelled = True
+        finally:
+            progress.close()
+
+        with wait_cursor():
+            self.handle_api_call(wsm.refreshModel, "")
+        self.showDetailsPlaceholder()
+        self.showUploadSummary(result, cancelled)
+
+    def showUploadSummary(self, result, cancelled):
+        def listing(names):
+            shown = [f"  \u2022 {n}" for n in names[:6]]
+            if len(names) > 6:
+                shown.append(f"  \u2026 and {len(names) - 6} more")
+            return "\n".join(shown)
+
+        lines = []
+        if cancelled:
+            lines.append("The upload was cancelled.")
+        if result["new"]:
+            lines.append(f"Uploaded {plural(len(result['new']), 'new file')}.")
+        if result["updated"]:
+            lines.append(
+                f"Uploaded new versions of {plural(len(result['updated']), 'file')}."
+            )
+        if result["synced"]:
+            lines.append(f"{plural(result['synced'], 'file')} already up to date.")
+        if result["server newer"]:
+            count = len(result["server newer"])
+            verb = "is" if count == 1 else "are"
+            lines.append(
+                f"Skipped {plural(count, 'file')} that {verb} newer on Lens "
+                "(open them to review the changes):\n"
+                + listing(result["server newer"])
+            )
+        if result["no message"]:
+            lines.append(
+                f"Skipped {plural(len(result['no message']), 'changed file')} "
+                "(no commit message given)."
+            )
+        if result["failed"]:
+            names = [f"{name}: {error}" for name, error in result["failed"]]
+            lines.append(
+                f"Failed to upload {plural(len(names), 'item')}:\n" + listing(names)
+            )
+        if not lines:
+            lines.append("There was nothing to upload.")
+
+        box = QMessageBox.warning if result["failed"] else QMessageBox.information
+        box(self, "Upload to Lens", "\n\n".join(lines))
+
     def layoutSplitters(self):
         return [
             (self.form.workspaceSplitter, "workspaceSplitterState"),
@@ -2420,6 +2728,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
     def showFileDetailsPanel(self):
         """Show the details of the selected file."""
         self.ensureDetailsPaneShown()
+        self.hideSelectionPanel()
         self.form.detailsPlaceholder.setVisible(False)
         self.form.detailsSplitter.setVisible(True)
         self.form.thumbnail_label.show()
@@ -2428,6 +2737,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
     def showDetailsPlaceholder(self, message=DETAILS_PLACEHOLDER):
         """Keep the details pane in place (no jumping layout), with a hint."""
         self.ensureDetailsPaneShown()
+        self.hideSelectionPanel()
         self.form.detailsSplitter.setVisible(False)
         self.form.detailsPlaceholder.setText(message)
         self.form.detailsPlaceholder.setVisible(True)
@@ -2952,16 +3262,36 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
     def showFileContextMenuDir(self, fileItem, pos, index):
         menu = QtGui.QMenu()
+        uploadAction = menu.addAction("Upload Folder to Lens")
+        uploadAction.setEnabled(self.is_connected())
+        menu.addSeparator()
         deleteAction = menu.addAction("Delete Directory")
 
         action = menu.exec_(self.activeFileView().viewport().mapToGlobal(pos))
         if action == deleteAction:
             self.deleteDirectory(fileItem, index)
+        elif action == uploadAction:
+            self.uploadItems([fileItem])
+
+    def showMultiSelectionContextMenu(self, items, pos):
+        menu = QtGui.QMenu()
+        count = len(self.uploadCandidates(items))
+        uploadAction = menu.addAction(
+            f"Upload {plural(count, 'item')} to Lens" if count else "Nothing to upload"
+        )
+        uploadAction.setEnabled(bool(count) and self.is_connected())
+        action = menu.exec_(self.activeFileView().viewport().mapToGlobal(pos))
+        if action == uploadAction:
+            self.uploadItems(items)
 
     def showFileContextMenu(self, pos):
         index = self.activeFileView().indexAt(pos)
         file_item = self.currentWorkspaceModel.data(index, WorkspaceModel.FileItemRole)
         if file_item is None:
+            return
+        selected = self.selectedFileItems()
+        if len(selected) > 1 and file_item in selected:
+            self.showMultiSelectionContextMenu(selected, pos)
             return
 
         if file_item.is_folder:

@@ -90,6 +90,26 @@ def format_timestamp_ms(ms):
     return datetime.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M")
 
 
+# States of a file when uploading a folder (see ServerWorkspaceModel.uploadFolder)
+UPLOAD_NEW = "new"
+UPLOAD_CHANGED = "changed"
+UPLOAD_SYNCED = "synced"
+UPLOAD_SERVER_NEWER = "server newer"
+
+
+def count_local_files(path):
+    """Number of files in a local folder (recursively), as uploaded."""
+    count = 0
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        count += sum(
+            1
+            for f in files
+            if not f.startswith(".") and not f.lower().endswith(".fcbak")
+        )
+    return count
+
+
 class TokenRefreshThread(QThread):
     token_refreshed = Signal()
 
@@ -798,8 +818,11 @@ class ServerWorkspaceModel(WorkspaceModel):
         # raises APIClientException
 
         file_path = Utils.joinPath(self.getFullPath(), fileName)
+        # Only FreeCAD documents can link to other documents (STEP, STL, ... can't
+        # be read by the link check)
         if (
-            check_links.find_paths_links_file(file_path)
+            Utils.is_freecad_document(fileName)
+            and check_links.find_paths_links_file(file_path)
             and self.apiClient.is_user_solo()
         ):
             raise APIClient.APIClientTierException(
@@ -855,6 +878,69 @@ class ServerWorkspaceModel(WorkspaceModel):
 
     def summarizeWorkspace(self):
         return {k: self.workspace[k] for k in ("_id", "name", "refName", "open")}
+
+    # ####
+    # Uploading folders (recursively)
+    # ####
+
+    def uploadFolder(self, folderName, uploadFile):
+        """Upload the contents of a local sub folder of the current folder.
+
+        The folder is created on the server if needed.  For every file
+        uploadFile(model, fileName, fileId, state) is called, with the model
+        temporarily "inside" that folder (so model.upload() targets the right
+        server folder).  state is one of:
+        - UPLOAD_NEW: not on the server yet (fileId is None)
+        - UPLOAD_CHANGED: the local copy is newer than the server version
+        - UPLOAD_SYNCED: same as the server version
+        - UPLOAD_SERVER_NEWER: the server version is newer (do not overwrite)
+
+        raises APIClientException
+        """
+        currentDir = self.currentDirectory[-1]
+        listing = self.apiClient.getDirectory(currentDir["_id"])
+        serverDir = next(
+            (d for d in listing["directories"] if d["name"] == folderName), None
+        )
+        if serverDir is None:
+            serverDir = {"_id": self.createDir(folderName), "name": folderName}
+
+        previousSubPath = self.subPath
+        self.currentDirectory.append(serverDir)
+        self.subPath = Utils.joinPath(self.subPath, folderName)
+        try:
+            self._uploadCurrentFolder(uploadFile)
+        finally:
+            self.currentDirectory.pop()
+            self.subPath = previousSubPath
+
+    def _uploadCurrentFolder(self, uploadFile):
+        currentDir = self.currentDirectory[-1]
+        listing = self.apiClient.getDirectory(currentDir["_id"])
+        serverFiles = {f["custFileName"]: f for f in listing["files"]}
+        folder = self.getFullPath()
+        for name in sorted(os.listdir(folder), key=str.lower):
+            if name.startswith(".") or name.lower().endswith(".fcbak"):
+                continue
+            path = Utils.joinPath(folder, name)
+            if os.path.isdir(path):
+                self.uploadFolder(name, uploadFile)
+                continue
+            serverFile = serverFiles.get(name)
+            if serverFile is None:
+                uploadFile(self, name, None, UPLOAD_NEW)
+                continue
+            serverDate, _ = VersionModel.getVersionDateTime(
+                serverFile["currentVersion"]
+            )
+            localDate = Utils.getFileUpdatedAt(path)
+            if localDate > serverDate:
+                state = UPLOAD_CHANGED
+            elif localDate < serverDate:
+                state = UPLOAD_SERVER_NEWER
+            else:
+                state = UPLOAD_SYNCED
+            uploadFile(self, name, serverFile["_id"], state)
 
     def createDir(self, nameDirectory):
         # raises an APIClientException
