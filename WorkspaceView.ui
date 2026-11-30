@@ -262,13 +262,42 @@ SPDX-License-Identifier: LGPL-2.0-or-later
               <number>2</number>
              </property>
              <item>
+              <widget class="QLineEdit" name="fileSearchEdit">
+               <property name="minimumSize">
+                <size>
+                 <width>120</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="toolTip">
+                <string>Search all files and folders in this workspace (Ctrl+F)</string>
+               </property>
+               <property name="placeholderText">
+                <string>Search this workspace</string>
+               </property>
+               <property name="clearButtonEnabled">
+                <bool>true</bool>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLabel" name="searchCountLabel">
+               <property name="text">
+                <string/>
+               </property>
+              </widget>
+             </item>
+             <item>
               <spacer name="horizontalSpacerFileToolbar">
                <property name="orientation">
                 <enum>Qt::Horizontal</enum>
                </property>
+               <property name="sizeType">
+                <enum>QSizePolicy::Fixed</enum>
+               </property>
                <property name="sizeHint" stdset="0">
                 <size>
-                 <width>40</width>
+                 <width>12</width>
                  <height>10</height>
                 </size>
                </property>
@@ -372,6 +401,55 @@ SPDX-License-Identifier: LGPL-2.0-or-later
           </property>
           <property name="allColumnsShowFocus">
            <bool>true</bool>
+          </property>
+         </widget>
+         <widget class="QTreeView" name="searchResults">
+          <property name="toolTip">
+           <string>Click a result to show it, double-click to go to its folder</string>
+          </property>
+          <property name="alternatingRowColors">
+           <bool>true</bool>
+          </property>
+          <property name="selectionBehavior">
+           <enum>QAbstractItemView::SelectRows</enum>
+          </property>
+          <property name="rootIsDecorated">
+           <bool>false</bool>
+          </property>
+          <property name="uniformRowHeights">
+           <bool>true</bool>
+          </property>
+          <property name="itemsExpandable">
+           <bool>false</bool>
+          </property>
+          <property name="allColumnsShowFocus">
+           <bool>true</bool>
+          </property>
+         </widget>
+         <widget class="QListView" name="searchGrid">
+          <property name="toolTip">
+           <string>Click a result to show it, double-click to go to its folder</string>
+          </property>
+          <property name="selectionMode">
+           <enum>QAbstractItemView::SingleSelection</enum>
+          </property>
+          <property name="movement">
+           <enum>QListView::Static</enum>
+          </property>
+          <property name="resizeMode">
+           <enum>QListView::Adjust</enum>
+          </property>
+          <property name="spacing">
+           <number>4</number>
+          </property>
+          <property name="viewMode">
+           <enum>QListView::IconMode</enum>
+          </property>
+          <property name="uniformItemSizes">
+           <bool>true</bool>
+          </property>
+          <property name="wordWrap">
+           <bool>false</bool>
           </property>
          </widget>
          <widget class="QListView" name="fileGrid">

@@ -51,6 +51,12 @@ from APIClient import (
     fancy_handle,
 )
 from file_thumbnails import FileThumbnailProvider
+from file_search import (
+    WorkspaceSearchIndexer,
+    SearchResultsModel,
+    search as search_entries,
+    MAX_RESULTS as SEARCH_MAX_RESULTS,
+)
 from Workspace import (
     WorkspaceModel,
     ServerWorkspaceModel,
@@ -384,6 +390,25 @@ THUMB_SIZES = {
 }
 
 
+SEARCH_INDEX_MAX_AGE = 30  # seconds before a new search rebuilds the index
+SEARCH_DELAY_MS = 150  # wait for the user to stop typing
+
+
+def make_search_icon(color):
+    """A magnifier icon in the theme's text color."""
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    pen = QtGui.QPen(color, 3)
+    pen.setCapStyle(QtCore.Qt.RoundCap)
+    painter.setPen(pen)
+    painter.drawEllipse(QtCore.QRectF(5, 5, 15, 15))
+    painter.drawLine(QtCore.QPointF(18.5, 18.5), QtCore.QPointF(26, 26))
+    painter.end()
+    return QIcon(pixmap)
+
+
 def make_view_icon(kind, color):
     """Draw the list/grid toggle icons in the theme's text color."""
     pixmap = QPixmap(32, 32)
@@ -416,16 +441,22 @@ class FileListRowDelegate(QStyledItemDelegate):
 
 
 class FileGridDelegate(QStyledItemDelegate):
-    """Draws a file as a card: square thumbnail, name and colored status."""
+    """Draws a file as a card: square thumbnail, name and colored status.
 
-    def __init__(self, parent=None):
+    show_folder: also show the folder of the file (for search results).
+    Works with any model that has COL_STATUS (and COL_FOLDER) and StatusRole.
+    """
+
+    def __init__(self, parent=None, show_folder=False):
         super().__init__(parent)
+        self.show_folder = show_folder
         self.setIconSize(THUMB_SIZES["grid"][1])
 
     def setIconSize(self, icon):
         """Size of the square thumbnail; the card grows with it."""
         self.ICON = icon
-        self.CELL = QtCore.QSize(icon + 36, icon + 60)
+        extra = 16 if self.show_folder else 0
+        self.CELL = QtCore.QSize(icon + 36, icon + 60 + extra)
 
     def sizeHint(self, option, index):
         return self.CELL
@@ -459,7 +490,9 @@ class FileGridDelegate(QStyledItemDelegate):
             icon.paint(painter, icon_rect)
 
         # a dot in the status color on files that are not in sync
-        file_status = index.data(WorkspaceModel.StatusRole)
+        model = index.model()
+        status_role = getattr(model, "StatusRole", WorkspaceModel.StatusRole)
+        file_status = index.data(status_role)
         if isinstance(file_status, FileStatus) and file_status != FileStatus.SYNCED:
             radius = 7
             center = QtCore.QPointF(
@@ -481,21 +514,35 @@ class FileGridDelegate(QStyledItemDelegate):
             metrics.elidedText(name, QtCore.Qt.ElideMiddle, name_rect.width()),
         )
 
-        status_index = index.model().index(index.row(), WorkspaceModel.COL_STATUS)
+        small = QtGui.QFont(option.font)
+        if small.pointSizeF() > 0:
+            small.setPointSizeF(max(small.pointSizeF() * 0.88, 7))
+        painter.setFont(small)
+        small_metrics = QtGui.QFontMetrics(small)
+        line_rect = name_rect.translated(0, metrics.height() + 2)
+
+        if self.show_folder and hasattr(model, "COL_FOLDER"):
+            folder = model.index(index.row(), model.COL_FOLDER).data() or ""
+            muted = QtGui.QColor(palette.color(QtGui.QPalette.Text))
+            muted.setAlpha(150)
+            painter.setPen(muted)
+            painter.drawText(
+                line_rect,
+                QtCore.Qt.AlignCenter,
+                small_metrics.elidedText(
+                    folder, QtCore.Qt.ElideLeft, line_rect.width()
+                ),
+            )
+            line_rect = line_rect.translated(0, small_metrics.height() + 2)
+
+        status_column = getattr(model, "COL_STATUS", WorkspaceModel.COL_STATUS)
+        status_index = model.index(index.row(), status_column)
         status = status_index.data(QtCore.Qt.DisplayRole)
         if status:
             color = status_index.data(QtCore.Qt.ForegroundRole)
-            small = QtGui.QFont(option.font)
-            if small.pointSizeF() > 0:
-                small.setPointSizeF(max(small.pointSizeF() * 0.88, 7))
-            painter.setFont(small)
             if isinstance(color, QtGui.QColor):
                 painter.setPen(color)
-            painter.drawText(
-                name_rect.translated(0, metrics.height() + 2),
-                QtCore.Qt.AlignCenter,
-                status,
-            )
+            painter.drawText(line_rect, QtCore.Qt.AlignCenter, status)
         painter.restore()
 
 
@@ -1363,6 +1410,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.currentWorkspaceModel.thumbnailProvider = self.fileThumbnails
         self.form.fileList.setModel(self.currentWorkspaceModel)
         self.form.fileGrid.setModel(self.currentWorkspaceModel)
+        self.resetSearch()
         for view in (self.form.fileList, self.form.fileGrid):
             view.selectionModel().selectionChanged.connect(self.fileSelectionChanged)
         self.configureFileListColumns()
@@ -1378,6 +1426,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.currentWorkspaceModel = None
         self.form.fileList.setModel(None)
         self.form.fileGrid.setModel(None)
+        self.resetSearch()
         self.workspacesModel.refreshModel()
         self.switch_view()
         self.form.workspaceNameLabel.setText("")
@@ -2172,6 +2221,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
         with wait_cursor():
             self.handle_api_call(trySync, "Synchronizing the file with Lens failed.")
+        self.refreshSearchIndex()
         self.reselectFile(file_item.name)
 
     def reselectFile(self, name):
@@ -2291,6 +2341,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         for view in (self.form.fileList, self.form.fileGrid):
             view.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.createSelectionPanel()
+        self.fileViewMode = FILE_VIEW_LIST
 
         grid = self.form.fileGrid
         self.fileGridDelegate = FileGridDelegate(grid)
@@ -2322,6 +2373,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.form.gridViewBtn.clicked.connect(
             lambda: self.setFileViewMode(FILE_VIEW_GRID)
         )
+        self.setupSearch()
         self.setFileViewMode(p.GetString("fileViewMode", FILE_VIEW_LIST))
 
     def setFileViewMode(self, mode):
@@ -2332,7 +2384,11 @@ class WorkspaceView(QtWidgets.QScrollArea):
         previous = self.activeFileView()
         new = self.form.fileGrid if mode == FILE_VIEW_GRID else self.form.fileList
         current = previous.currentIndex()
-        self.form.fileViews.setCurrentWidget(new)
+        self.fileViewMode = mode
+        if self.isSearching():
+            self.form.fileViews.setCurrentWidget(self.searchResultsView())
+        else:
+            self.form.fileViews.setCurrentWidget(new)
         if new is not previous and current.isValid() and new.model() is not None:
             index = new.model().index(current.row(), 0)
             new.setCurrentIndex(index)
@@ -2350,9 +2406,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         slider.blockSignals(False)
 
     def currentFileViewMode(self):
-        if self.activeFileView() is self.form.fileGrid:
-            return FILE_VIEW_GRID
-        return FILE_VIEW_LIST
+        return getattr(self, "fileViewMode", FILE_VIEW_LIST)
 
     def thumbnailSize(self, mode):
         minimum, default, maximum = THUMB_SIZES[mode]
@@ -2366,22 +2420,252 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
     def applyThumbnailSize(self, mode, size):
         if mode == FILE_VIEW_GRID:
-            grid = self.form.fileGrid
-            self.fileGridDelegate.setIconSize(size)
-            grid.setIconSize(QtCore.QSize(size, size))
-            grid.setGridSize(self.fileGridDelegate.CELL)
+            grids = [(self.form.fileGrid, self.fileGridDelegate)]
+            if getattr(self, "searchGridDelegate", None) is not None:
+                grids.append((self.form.searchGrid, self.searchGridDelegate))
+            for grid, delegate in grids:
+                delegate.setIconSize(size)
+                grid.setIconSize(QtCore.QSize(size, size))
+                grid.setGridSize(delegate.CELL)
         else:
             self.form.fileList.setIconSize(QtCore.QSize(size, size))
+            self.form.searchResults.setIconSize(QtCore.QSize(size, size))
         self.form.thumbSizeSlider.setToolTip(f"Thumbnail size: {size} px")
 
     def activeFileView(self):
-        """The file view (list or grid) that is shown."""
-        return self.form.fileViews.currentWidget()
+        """The file view (list or grid) of the current folder."""
+        if self.currentFileViewMode() == FILE_VIEW_GRID:
+            return self.form.fileGrid
+        return self.form.fileList
 
     def fileThumbnailsUpdated(self):
         """New thumbnails were loaded: repaint the file views."""
-        self.form.fileList.viewport().update()
-        self.form.fileGrid.viewport().update()
+        for view in (
+            self.form.fileList,
+            self.form.fileGrid,
+            self.form.searchResults,
+            self.form.searchGrid,
+        ):
+            view.viewport().update()
+
+    # ####
+    # Searching the whole workspace
+    # ####
+
+    def setupSearch(self):
+        edit = self.form.fileSearchEdit
+        color = edit.palette().color(QtGui.QPalette.Text)
+        edit.addAction(make_search_icon(color), QtWidgets.QLineEdit.LeadingPosition)
+
+        self.searchIndexer = WorkspaceSearchIndexer(self)
+        self.searchIndexer.updated.connect(self.searchIndexUpdated)
+        self.searchModel = SearchResultsModel(self)
+        self.searchModel.thumbnailProvider = self.fileThumbnails
+
+        view = self.form.searchResults
+        view.setModel(self.searchModel)
+        self.searchRowDelegate = FileListRowDelegate(view)
+        view.setItemDelegate(self.searchRowDelegate)
+        header = view.header()
+        header.setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
+        header.setStretchLastSection(True)
+        view.setColumnWidth(SearchResultsModel.COL_NAME, 300)
+        view.setColumnWidth(SearchResultsModel.COL_FOLDER, 220)
+        grid = self.form.searchGrid
+        grid.setModel(self.searchModel)
+        self.searchGridDelegate = FileGridDelegate(grid, show_folder=True)
+        grid.setItemDelegate(self.searchGridDelegate)
+        grid.setMouseTracking(True)
+        # results use the same view sizes as the folder views
+        for mode in (FILE_VIEW_LIST, FILE_VIEW_GRID):
+            self.applyThumbnailSize(mode, self.thumbnailSize(mode))
+
+        for results in (view, grid):
+            results.clicked.connect(lambda index: self.openSearchResult(index, False))
+            results.doubleClicked.connect(
+                lambda index: self.openSearchResult(index, True)
+            )
+
+        self.searchTimer = QtCore.QTimer(self)
+        self.searchTimer.setSingleShot(True)
+        self.searchTimer.setInterval(SEARCH_DELAY_MS)
+        self.searchTimer.timeout.connect(self.runSearch)
+        edit.textChanged.connect(lambda text: self.searchTimer.start())
+
+        self.searchKeyFilter = EventHandlerFilter(self.searchKeyEvent, self)
+        edit.installEventFilter(self.searchKeyFilter)
+        view.installEventFilter(self.searchKeyFilter)
+        grid.installEventFilter(self.searchKeyFilter)
+
+        # QShortcut is in QtWidgets (Qt5) or QtGui (Qt6)
+        QShortcut = getattr(QtWidgets, "QShortcut", None) or QtGui.QShortcut
+        shortcut = QShortcut(QtGui.QKeySequence.Find, self.form)
+        shortcut.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        shortcut.activated.connect(self.focusSearch)
+
+        muted = muted_color(self.form.fileStatusLabel).name()
+        self.form.searchCountLabel.setStyleSheet(f"color: {muted};")
+        self.form.searchCountLabel.setVisible(False)
+
+    def searchResultsView(self):
+        """The results view matching the selected view (list or thumbnails)."""
+        if self.currentFileViewMode() == FILE_VIEW_GRID:
+            return self.form.searchGrid
+        return self.form.searchResults
+
+    def focusSearch(self):
+        self.form.fileSearchEdit.setFocus()
+        self.form.fileSearchEdit.selectAll()
+
+    def isSearching(self):
+        edit = getattr(self.form, "fileSearchEdit", None)
+        return bool(edit and edit.text().strip())
+
+    def searchKeyEvent(self, obj, event):
+        """Esc clears, Down goes to the results, Enter opens a result."""
+        if event.type() != QtCore.QEvent.KeyPress:
+            return False
+        key = event.key()
+        edit = self.form.fileSearchEdit
+        view = self.searchResultsView()
+        enter = key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter)
+        if key == QtCore.Qt.Key_Escape and edit.text():
+            self.clearSearch()
+            self.activeFileView().setFocus()
+            return True
+        if obj is edit:
+            if key == QtCore.Qt.Key_Down and self.searchModel.rowCount():
+                view.setFocus()
+                view.setCurrentIndex(self.searchModel.index(0, 0))
+                return True
+            if enter and self.searchModel.rowCount():
+                self.searchTimer.stop()
+                self.runSearch()
+                index = view.currentIndex()
+                if not index.isValid():
+                    index = self.searchModel.index(0, 0)
+                self.openSearchResult(index, leave=True)
+                return True
+        elif obj is view and enter and view.currentIndex().isValid():
+            self.openSearchResult(view.currentIndex(), leave=True)
+            return True
+        return False
+
+    def runSearch(self):
+        wsm = self.currentWorkspaceModel
+        query = self.form.fileSearchEdit.text().strip()
+        if not query or wsm is None:
+            self.exitSearchView()
+            return
+        indexer = self.searchIndexer
+        if indexer.is_stale(SEARCH_INDEX_MAX_AGE):
+            directories = getattr(wsm, "currentDirectory", None)
+            api = wsm.apiClient if self.is_connected() else None
+            indexer.build(wsm.path, api, directories[0] if directories else None)
+
+        results = search_entries(indexer.entries, query)
+        self.searchModel.setResults(results, indexer.server_checked, wsm.path)
+        self.form.fileViews.setCurrentWidget(self.searchResultsView())
+
+        if indexer.building and not indexer.entries:
+            text = "Searching\u2026"
+        elif not results:
+            text = "No matches"
+        else:
+            text = plural(len(results), "result")
+            if len(results) >= SEARCH_MAX_RESULTS:
+                text = f"first {len(results)} results"
+        if indexer.building and indexer.entries:
+            text += " \u00b7 searching Lens\u2026"
+        self.form.searchCountLabel.setText(text)
+        self.form.searchCountLabel.setVisible(True)
+
+    def searchIndexUpdated(self, generation, entries, server_checked, done):
+        if self.searchIndexer.accept(generation, entries, server_checked, done):
+            if self.isSearching():
+                self.runSearch()
+
+    def exitSearchView(self):
+        self.form.fileViews.setCurrentWidget(self.activeFileView())
+        self.form.searchCountLabel.setVisible(False)
+
+    def clearSearch(self):
+        edit = self.form.fileSearchEdit
+        edit.blockSignals(True)
+        edit.clear()
+        edit.blockSignals(False)
+        self.searchTimer.stop()
+        self.exitSearchView()
+
+    def resetSearch(self):
+        """Another workspace: forget the index and clear the search."""
+        if getattr(self, "searchIndexer", None) is None:
+            return
+        self.searchIndexer.invalidate()
+        self.searchModel.setResults([], False, "")
+        self.clearSearch()
+
+    def refreshSearchIndex(self):
+        """Files changed (e.g. uploaded): rebuild the index when needed."""
+        if getattr(self, "searchIndexer", None) is None:
+            return
+        self.searchIndexer.invalidate()
+        if self.isSearching():
+            self.runSearch()
+
+    def openSearchResult(self, index, leave):
+        """Go to the folder of a result and show it.  leave: close the search."""
+        entry = self.searchModel.entry(index.row()) if index.isValid() else None
+        if entry is None:
+            return
+        folder = entry.path if entry.is_folder else entry.folder
+        with wait_cursor():
+            found = self.navigateToFolder(folder)
+        if not found:
+            QMessageBox.information(
+                self, "Search", f"The folder '{folder}' could not be opened."
+            )
+            return
+        if entry.is_folder:
+            leave = True
+        else:
+            self.reselectFile(entry.name)
+        if leave:
+            self.clearSearch()
+            self.activeFileView().setFocus()
+
+    def navigateToFolder(self, folder):
+        """Open a folder of the workspace, given relative to its top level."""
+        wsm = self.currentWorkspaceModel
+        if wsm is None:
+            return False
+        target = [part for part in folder.split("/") if part]
+        current = [part for part in wsm.subPath.replace("\\", "/").split("/") if part]
+        if current == target:
+            return True
+        if current != target[: len(current)]:
+            # back to the top level of the workspace
+            if hasattr(wsm, "currentDirectory"):
+                wsm.currentDirectory = wsm.currentDirectory[:1]
+            wsm.subPath = ""
+            wsm.refreshModel()
+            current = []
+        for name in target[len(current) :]:
+            row = next(
+                (
+                    row
+                    for row, item in enumerate(wsm.files)
+                    if item.is_folder and item.name == name
+                ),
+                None,
+            )
+            if row is None:
+                self.setWorkspaceNameLabel()
+                return False
+            wsm.openDirectory(wsm.index(row, 0))
+        self.setWorkspaceNameLabel()
+        self.showDetailsPlaceholder()
+        return True
 
     def createOpenVersionButton(self):
         """'Open selected version' sits in the corner of the tab bar, so the
@@ -2638,6 +2922,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.handle_api_call(wsm.refreshModel, "")
         self.showDetailsPlaceholder()
         self.showUploadSummary(result, cancelled)
+        self.refreshSearchIndex()
 
     def showUploadSummary(self, result, cancelled):
         def listing(names):
