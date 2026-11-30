@@ -15,6 +15,10 @@ from APIClient import fancy_handle, APICallResult, APIClientLoggedOutException
 import Utils
 
 
+# Profiles (profile.json, workspaceList.json, login tokens) stay in FreeCAD's cache.
+# Workspace CAD files default to CACHE_PATH/<profile_name>/ as well, but each
+# profile (server instance) can override that with its own `files_path`
+# (see models/profile.py: get_files_path).
 CACHE_PATH = FreeCAD.getUserCachePath() + "Ondsel-Lens/"
 
 

@@ -82,6 +82,9 @@ class ManageProfilesDialog(QDialog):
         )
         if edit_profile_dialog.exec() == QDialog.Accepted:
             updated_profile = edit_profile_dialog.get_profile()
+            # Keep the in-memory profile in sync so the new files location is
+            # used straight away (not only after a restart).
+            profile.files_path = updated_profile.files_path
             self.profile_manager.update_profile(updated_profile)
 
     def get_selected_profile(self) -> Profile:

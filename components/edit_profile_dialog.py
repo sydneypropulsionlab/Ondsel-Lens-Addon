@@ -11,6 +11,10 @@ from PySide.QtWidgets import (
     QFormLayout,
     QLineEdit,
     QLabel,
+    QWidget,
+    QHBoxLayout,
+    QPushButton,
+    QFileDialog,
 )
 
 import FreeCADGui
@@ -18,6 +22,7 @@ import FreeCADGui
 import Utils
 
 from models.profile import Profile, ProfileManager
+from DataModels import CACHE_PATH
 
 logger = Utils.getLogger(__name__)
 
@@ -59,10 +64,46 @@ class EditProfileDialog(QDialog):
             self.ui.api_url_input.setText(profile.api_url)
             self.ui.email_input.setText(profile.email)
 
+        self.add_files_path_row()
+
         self.ui.buttonBox.accepted.connect(self.accept)
         self.ui.buttonBox.rejected.connect(self.reject)
 
         self.ui.email_input.textChanged.connect(self.validate_input)
+
+    def add_files_path_row(self):
+        """Per-profile folder for workspace files (empty = Lens cache)."""
+        self.files_path_input = QLineEdit()
+        self.files_path_input.setMinimumWidth(350)
+        self.files_path_input.setPlaceholderText(
+            "Default: " + Utils.joinPath(CACHE_PATH, "<profile name>")
+        )
+        if self.profile is not None:
+            self.files_path_input.setText(self.profile.files_path)
+
+        browse_button = QPushButton("Browse...")
+        browse_button.clicked.connect(self.browse_files_path)
+
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(self.files_path_input)
+        row_layout.addWidget(browse_button)
+
+        label = QLabel("Files Location")
+        label.setToolTip(
+            "Folder where the workspace files of this server are stored, "
+            "e.g. a Dropbox folder. Leave empty to use the Lens cache."
+        )
+        self.ui.formLayout.addRow(label, row)
+
+    def browse_files_path(self):
+        start = self.files_path_input.text().strip() or CACHE_PATH
+        new_dir = QFileDialog.getExistingDirectory(
+            self, "Choose the folder for this profile's workspace files", start
+        )
+        if new_dir:
+            self.files_path_input.setText(new_dir)
 
     def validate_input(self):
         valid_input = True
@@ -98,7 +139,12 @@ class EditProfileDialog(QDialog):
         lens_url = self.get_text_input_field(self.ui.lens_url_input)
         api_url = self.get_text_input_field(self.ui.api_url_input)
         email = self.ui.email_input.text()
+        files_path = self.files_path_input.text().strip()
 
         return Profile(
-            name=name_profile, lens_url=lens_url, api_url=api_url, email=email
+            name=name_profile,
+            lens_url=lens_url,
+            api_url=api_url,
+            email=email,
+            files_path=files_path,
         )

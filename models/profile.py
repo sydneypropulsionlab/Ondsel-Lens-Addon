@@ -30,10 +30,24 @@ class Profile:
     access_token: str = ""
     logged_in: bool = True
     user: Dict[str, Any] = field(default_factory=dict)
+    # Folder where this server instance's workspace files are stored.
+    # Empty means the original Lens location: CACHE_PATH/<profile name>/
+    files_path: str = ""
 
     @classmethod
     def from_json(cls, json_data):
         return Utils.import_json_forgiving_of_extra_fields(cls, json_data)
+
+
+def get_files_path(profile: Profile) -> str:
+    """Root folder for this profile's workspace files.
+
+    Workspaces are stored as <root>/<workspace_id>/...
+    """
+    custom = (profile.files_path or "").strip()
+    if custom:
+        return custom.replace("\\", "/").rstrip("/")
+    return Utils.joinPath(CACHE_PATH, profile.name)
 
 
 class ProfileManager:

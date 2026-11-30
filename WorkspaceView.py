@@ -61,7 +61,7 @@ from components.choose_download_action_dialog import ChooseDownloadActionDialog
 from components.manage_profiles_dialog import ManageProfilesDialog
 from components.login_dialog import LoginDialog
 
-from models.profile import ProfileManager, Profile
+from models.profile import ProfileManager, Profile, get_files_path
 
 import lens_command
 
@@ -1059,6 +1059,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.current_workspace,
             apiClient=self.api,
             profile_name=profile.name,
+            files_path=get_files_path(profile),
         )
         self.setWorkspaceNameLabel()
         self.form.fileList.setModel(self.currentWorkspaceModel)

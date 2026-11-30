@@ -96,8 +96,12 @@ class WorkspaceModel(QAbstractListModel):
         self._id = workspaceDict["_id"]
 
         self.name = workspaceDict["name"]
-        profile_path = Utils.joinPath(CACHE_PATH, kwargs.get("profile_name", ""))
-        self.path = Utils.joinPath(profile_path, self._id)
+        # files_path: per-profile (server instance) root for workspace files.
+        # Falls back to the original Lens location CACHE_PATH/<profile_name>.
+        files_path = kwargs.get("files_path") or Utils.joinPath(
+            CACHE_PATH, kwargs.get("profile_name", "")
+        )
+        self.path = Utils.joinPath(files_path, self._id)
         self.subPath = kwargs.get("subPath", "")
         self.files = []
 
