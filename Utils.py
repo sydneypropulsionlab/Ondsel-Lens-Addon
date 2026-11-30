@@ -11,6 +11,8 @@ import logging
 from urllib.parse import urlparse
 import zipfile
 import shutil
+import subprocess
+import sys
 from contextlib import contextmanager
 from urllib.parse import urlparse
 import requests
@@ -98,6 +100,86 @@ class __OndselEnv:
 
 
 env = __OndselEnv()
+
+
+def reveal_label():
+    """Menu text for showing a file in the system's file manager."""
+    if sys.platform.startswith("win"):
+        return "Show in Explorer"
+    if sys.platform == "darwin":
+        return "Show in Finder"
+    return "Show in File Manager"
+
+
+def _reveal_linux(path):
+    """Select the item via the freedesktop FileManager1 D-Bus interface
+    (Nautilus, Dolphin, Nemo, Thunar, Caja, ...)."""
+    from PySide.QtCore import QUrl
+
+    # fully percent-encoded; dbus-send also splits arrays on commas
+    uri = bytes(QUrl.fromLocalFile(path).toEncoded()).decode("ascii")
+    uri = uri.replace(",", "%2C")
+    if shutil.which("dbus-send"):
+        command = [
+            "dbus-send",
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            f"array:string:{uri}",
+            "string:",
+        ]
+    elif shutil.which("gdbus"):
+        command = [
+            "gdbus",
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            "org.freedesktop.FileManager1.ShowItems",
+            f"['{uri}']",
+            "",
+        ]
+    else:
+        return False
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=5)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def reveal_in_file_manager(path):
+    """Open the system file manager with path (a file or folder) selected.
+
+    Falls back to opening the containing folder.  Returns True on success.
+    """
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        return False
+    try:
+        if sys.platform.startswith("win"):
+            # the /select switch needs backslashes and the path quoted
+            subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+            return True
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", path])
+            return True
+        if _reveal_linux(path):
+            return True
+    except OSError as e:
+        getLogger(__name__).warning(f"Could not open the file manager: {e}")
+
+    from PySide.QtCore import QUrl
+    from PySide.QtGui import QDesktopServices
+
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    return QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
 
 def set_lens_url(lens_url):

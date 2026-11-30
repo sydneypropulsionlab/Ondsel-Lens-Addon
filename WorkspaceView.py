@@ -3684,6 +3684,9 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
     def showFileContextMenuFile(self, file_item, pos, index):
         menu = QtGui.QMenu()
+        revealAction = menu.addAction(Utils.reveal_label())
+        revealAction.setEnabled(os.path.exists(file_item.getPath()))
+        menu.addSeparator()
         openOnlineAction = menu.addAction("View in Lens")
         uploadAction = menu.addAction("Upload to Lens")
         downloadAction = menu.addAction("Download from Lens")
@@ -3722,6 +3725,8 @@ class WorkspaceView(QtWidgets.QScrollArea):
                 self.upload(index, file_item)
         elif action == rerenderAction:
             self.rerenderOnLens(file_item)
+        elif action == revealAction:
+            Utils.reveal_in_file_manager(file_item.getPath())
 
     # ####
     # Uploading files (initial commit or updating a version
@@ -3806,6 +3811,12 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
     def showFileContextMenuDir(self, fileItem, pos, index):
         menu = QtGui.QMenu()
+        folderPath = Utils.joinPath(
+            self.currentWorkspaceModel.getFullPath(), fileItem.name
+        )
+        revealAction = menu.addAction(Utils.reveal_label())
+        revealAction.setEnabled(os.path.isdir(folderPath))
+        menu.addSeparator()
         uploadAction = menu.addAction("Upload Folder to Lens")
         uploadAction.setEnabled(self.is_connected())
         menu.addSeparator()
@@ -3816,6 +3827,8 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.deleteDirectory(fileItem, index)
         elif action == uploadAction:
             self.uploadItems([fileItem])
+        elif action == revealAction:
+            Utils.reveal_in_file_manager(folderPath)
 
     def showMultiSelectionContextMenu(self, items, pos):
         menu = QtGui.QMenu()
