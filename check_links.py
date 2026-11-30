@@ -22,6 +22,17 @@ def find_paths_links_xml(xml_content):
     return paths_links
 
 
+def find_links_safe(file_path):
+    """Like find_paths_links_file, but [] for files that can't be read (not a
+    FreeCAD document, corrupt, missing)."""
+    if not file_path.lower().endswith(".fcstd"):
+        return []
+    try:
+        return find_paths_links_file(file_path)
+    except (FreeCADFileException, OSError, ET.ParseError):
+        return []
+
+
 def find_paths_links_file(file_path):
     """Find the paths of (missing) links in a FreeCAD file."""
 

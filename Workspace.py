@@ -841,10 +841,12 @@ class ServerWorkspaceModel(WorkspaceModel):
         currentDir = self.currentDirectory[-1]
         workspace = self.summarizeWorkspace()
 
+        modelId = None
         if fileId:
             result = self.apiClient.updateFileObj(
                 fileId, fileUpdateDate, uniqueName, currentDir, workspace, message
             )
+            modelId = (result or {}).get("modelId")
             # no longer needed
             # if extension.lower() in [".fcstd", ".obj"]:
             #     self.apiClient.regenerateModelObj(result["modelId"], fileId)
@@ -859,7 +861,9 @@ class ServerWorkspaceModel(WorkspaceModel):
             fileId = result["_id"]
             if extension.lower() in [".fcstd", ".obj", ".step", ".stp"]:
                 # TODO: This creates a file in the root directory as well
-                self.apiClient.createModel(fileId)
+                model = self.apiClient.createModel(fileId)
+                modelId = (model or {}).get("_id")
+        return {"fileId": fileId, "modelId": modelId}
 
     def openParentFolder(self):
         self.subPath = os.path.dirname(self.subPath)
@@ -919,7 +923,14 @@ class ServerWorkspaceModel(WorkspaceModel):
         listing = self.apiClient.getDirectory(currentDir["_id"])
         serverFiles = {f["custFileName"]: f for f in listing["files"]}
         folder = self.getFullPath()
-        for name in sorted(os.listdir(folder), key=str.lower):
+
+        # Upload documents that link to other documents last, so that what they
+        # link to is on the server when Lens renders them.
+        def order(name):
+            links = check_links.find_links_safe(Utils.joinPath(folder, name))
+            return (1 if links else 0, name.lower())
+
+        for name in sorted(os.listdir(folder), key=order):
             if name.startswith(".") or name.lower().endswith(".fcbak"):
                 continue
             path = Utils.joinPath(folder, name)

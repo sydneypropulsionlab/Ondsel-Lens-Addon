@@ -31,6 +31,7 @@ import FreeCADGui
 import AddonManager
 
 import Utils
+import check_links
 
 from DataModels import (
     WorkspaceListModel,
@@ -2221,6 +2222,9 @@ class WorkspaceView(QtWidgets.QScrollArea):
         if action is None:
             return
         kind = action[1]
+        if kind == "upload" and self.offerLinkedUploads(file_item):
+            self.reselectFile(file_item.name)
+            return
 
         def trySync():
             if kind == "upload":
@@ -2232,6 +2236,66 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.handle_api_call(trySync, "Synchronizing the file with Lens failed.")
         self.refreshSearchIndex()
         self.reselectFile(file_item.name)
+
+    def missingLinkedFiles(self, file_item):
+        """Files in the same folder that file_item links to and that are not
+        (up to date) on Lens."""
+        wsm = self.currentWorkspaceModel
+        if wsm is None:
+            return []
+        links = check_links.find_links_safe(file_item.getPath())
+        names = {
+            link.replace("\\", "/")
+            for link in links
+            if "/" not in link.replace("\\", "/")
+        }
+        return [
+            item
+            for item in wsm.files
+            if item.name in names
+            and wsm.fileStatus(item)
+            in (FileStatus.UNTRACKED, FileStatus.SERVER_COPY_OUTDATED)
+        ]
+
+    def offerLinkedUploads(self, file_item):
+        """Before uploading an assembly, offer to upload what it links to.
+
+        Returns True when handled here (uploaded together, or cancelled)."""
+        missing = self.missingLinkedFiles(file_item)
+        if not missing:
+            return False
+        names = "\n".join(f"  \u2022 {item.name}" for item in missing)
+        answer = QMessageBox.question(
+            self,
+            "Linked files",
+            f"{file_item.name} links to files that are not (up to date) on Lens:"
+            f"\n\n{names}\n\nLens needs them to render the assembly. "
+            "Upload them as well?",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.Yes,
+        )
+        if answer == QMessageBox.Yes:
+            self.uploadItems(missing + [file_item])
+            return True
+        return answer != QMessageBox.No
+
+    def rerenderOnLens(self, file_item):
+        model_id = file_item.getModelId()
+        file_id = (file_item.serverFileDict or {}).get("_id")
+        if not model_id or not file_id:
+            return
+
+        def tryRerender():
+            self.api.regenerateModelObj(model_id, file_id)
+            QMessageBox.information(
+                self,
+                "Re-render on Lens",
+                f"Lens is rendering {file_item.name} again. Reload the page in "
+                "Lens in a minute to see the result.",
+            )
+
+        with wait_cursor():
+            self.handle_api_call(tryRerender, "Re-rendering on Lens failed.")
 
     def reselectFile(self, name):
         """Select a file by name again (the model is rebuilt on refresh) and
@@ -2994,7 +3058,18 @@ class WorkspaceView(QtWidgets.QScrollArea):
         progress.setMinimumDuration(0)
         progress.setValue(0)
 
+        # documents that link to others last: what they link to goes first
+        files.sort(
+            key=lambda item: 1
+            if check_links.find_links_safe(
+                Utils.joinPath(wsm.getFullPath(), item.name)
+            )
+            else 0
+        )
+        linked_uploads = []  # (relative path, modelId, fileId) to re-render
+
         result = {
+            "rerendered": 0,
             "new": [],
             "updated": [],
             "synced": 0,
@@ -3019,14 +3094,20 @@ class WorkspaceView(QtWidgets.QScrollArea):
             ).replace("\\", "/")
             progress.setLabelText(f"Uploading {relative}")
             QApplication.processEvents()
+            def remember_links(uploaded):
+                path = Utils.joinPath(model.getFullPath(), name)
+                ids = uploaded if isinstance(uploaded, dict) else {}
+                if ids.get("modelId") and check_links.find_links_safe(path):
+                    linked_uploads.append((relative, ids["modelId"], ids["fileId"]))
+
             try:
                 if state == UPLOAD_NEW:
-                    model.upload(name)
+                    remember_links(model.upload(name))
                     result["new"].append(relative)
                 elif state == UPLOAD_CHANGED:
                     message = commit_message()
                     if message:
-                        model.upload(name, file_id, message)
+                        remember_links(model.upload(name, file_id, message))
                         result["updated"].append(relative)
                     else:
                         result["no message"].append(relative)
@@ -3059,6 +3140,16 @@ class WorkspaceView(QtWidgets.QScrollArea):
                 except Exception as e:
                     logger.warn(f"Failed to upload folder {folder.name}: {e}")
                     result["failed"].append((folder.name + "/", str(e)))
+            # Now that everything is on Lens, render the assemblies again so
+            # they find the documents they link to (avoids error 101)
+            for relative, model_id, file_id in linked_uploads:
+                progress.setLabelText(f"Re-rendering {relative}")
+                QApplication.processEvents()
+                try:
+                    self.api.regenerateModelObj(model_id, file_id)
+                    result["rerendered"] += 1
+                except Exception as e:
+                    result["failed"].append((f"re-render {relative}", str(e)))
         except UploadCancelled:
             cancelled = True
         finally:
@@ -3088,6 +3179,12 @@ class WorkspaceView(QtWidgets.QScrollArea):
             )
         if result["synced"]:
             lines.append(f"{plural(result['synced'], 'file')} already up to date.")
+        if result["rerendered"]:
+            count = result["rerendered"]
+            what = "1 assembly that links" if count == 1 else (
+                f"{count} assemblies that link"
+            )
+            lines.append(f"Asked Lens to re-render {what} to other files.")
         if result["server newer"]:
             count = len(result["server newer"])
             verb = "is" if count == 1 else "are"
@@ -3590,6 +3687,14 @@ class WorkspaceView(QtWidgets.QScrollArea):
         openOnlineAction = menu.addAction("View in Lens")
         uploadAction = menu.addAction("Upload to Lens")
         downloadAction = menu.addAction("Download from Lens")
+        rerenderAction = menu.addAction("Re-render on Lens")
+        rerenderAction.setToolTip(
+            "Let Lens render the model again, e.g. after uploading the files an "
+            "assembly links to"
+        )
+        rerenderAction.setEnabled(
+            self.is_connected() and file_item.getModelId() is not None
+        )
         menu.addSeparator()
         deleteAction = menu.addAction("Delete File")
         if self.is_connected():
@@ -3613,7 +3718,10 @@ class WorkspaceView(QtWidgets.QScrollArea):
         elif action == downloadAction:
             self.downloadFileIndex(index)
         elif action == uploadAction:
-            self.upload(index, file_item)
+            if not self.offerLinkedUploads(file_item):
+                self.upload(index, file_item)
+        elif action == rerenderAction:
+            self.rerenderOnLens(file_item)
 
     # ####
     # Uploading files (initial commit or updating a version
