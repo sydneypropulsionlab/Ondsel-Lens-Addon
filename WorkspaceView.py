@@ -52,7 +52,7 @@ from APIClient import (
     APICallResult,
     fancy_handle,
 )
-from file_thumbnails import FileThumbnailProvider
+from file_thumbnails import FileThumbnailProvider, is_step
 from markdown_view import MarkdownView, find_readme, is_markdown
 from file_search import (
     WorkspaceSearchIndexer,
@@ -1868,6 +1868,19 @@ class WorkspaceView(QtWidgets.QScrollArea):
         file_name = fileItem.name
         path = self.currentWorkspaceModel.getFullPath()
         pixmap = self.get_local_pixmap(path, file_name)
+        # A local STEP file is rendered in the background; until then the
+        # thumbnail of Lens (if any) is shown
+        self.detailsThumbnailPending = None
+        provider = getattr(self, "fileThumbnails", None)
+        if (
+            pixmap is None
+            and provider is not None
+            and is_step(file_name)
+            and os.path.isfile(Utils.joinPath(path, file_name))
+        ):
+            pixmap = provider.pixmap(fileItem, path)
+            if pixmap is None:
+                self.detailsThumbnailPending = (path, file_name)
         if pixmap is None:
             pixmap = self.get_server_pixmap(fileItem)
 
@@ -2777,7 +2790,19 @@ class WorkspaceView(QtWidgets.QScrollArea):
         return self.form.fileList
 
     def fileThumbnailsUpdated(self):
-        """New thumbnails were loaded: repaint the file views."""
+        """New thumbnails were loaded: repaint the file views, and show the
+        rendered STEP thumbnail in the details panel once it is ready."""
+        pending = getattr(self, "detailsThumbnailPending", None)
+        item = getattr(self, "currentDetailsFileItem", None)
+        if (
+            pending
+            and item is not None
+            and getattr(self, "thumbnailVersionId", None) is None
+            and self.currentWorkspaceModel is not None
+            and pending == (self.currentWorkspaceModel.getFullPath(), item.name)
+            and self.fileThumbnails.pixmap(item, pending[0]) is not None
+        ):
+            self.updateThumbnail(item)
         for view in (
             self.form.fileList,
             self.form.fileGrid,

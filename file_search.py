@@ -23,6 +23,7 @@ from PySide.QtGui import QIcon
 
 import Utils
 from Workspace import FileItem, FileStatus
+from file_thumbnails import file_type_icon
 from VersionModel import VersionModel
 
 logger = Utils.getLogger(__name__)
@@ -259,6 +260,9 @@ class SearchResultsModel(QAbstractTableModel):
         elif role == Qt.DecorationRole and column == self.COL_NAME:
             if entry.is_folder:
                 return QIcon(":/icons/folder.svg")
+            type_icon = file_type_icon(entry.name)
+            if type_icon is not None:
+                return type_icon
             if self.thumbnailProvider is not None:
                 folder = self.root
                 if entry.folder:

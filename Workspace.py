@@ -28,6 +28,7 @@ from DataModels import CACHE_PATH
 from VersionModel import VersionModel
 
 import check_links
+from file_thumbnails import file_type_icon
 
 from APIClient import fancy_handle, APICallResult
 
@@ -279,6 +280,9 @@ class WorkspaceModel(QAbstractTableModel):
         elif role == Qt.DecorationRole and column == self.COL_NAME:
             if file_item.is_folder:
                 return QIcon(":/icons/folder.svg")
+            type_icon = file_type_icon(file_item.name)
+            if type_icon is not None:
+                return type_icon
             if self.thumbnailProvider is not None:
                 icon = self.thumbnailProvider.icon(file_item, self.getFullPath())
                 if icon is not None:
@@ -832,7 +836,10 @@ class ServerWorkspaceModel(WorkspaceModel):
 
         logger.info(f"Uploading file {fileName}")
         base, extension = os.path.splitext(fileName)
-        uniqueName = f"{str(uuid.uuid4())}.fcstd"  # TODO replace .fcstd by {extension}
+        # Lens decides how to show a file from the extension of its unique
+        # name: a STEP file named .fcstd was sent to the FreeCAD worker as a
+        # FreeCAD document, which fails (no 3D view, no thumbnail).
+        uniqueName = f"{str(uuid.uuid4())}{extension.lower() or '.fcstd'}"
 
         fileUpdateDate = Utils.getFileUpdatedAt(file_path)
 

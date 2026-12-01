@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The Markdown mark by Dustin Curtis (github.com/dcurtis/markdown-mark), CC0 1.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="208" height="208" viewBox="0 -40 208 208">
+  <rect width="198" height="118" x="5" y="5" ry="10" fill="#f5f7fa" stroke="#5c6670" stroke-width="10"/>
+  <path fill="#3d4650" d="M30 98V30h20l20 25 20-25h20v68H90V59L70 84 50 59v39zm125 0l-30-33h20V30h20v35h20z"/>
+</svg>
