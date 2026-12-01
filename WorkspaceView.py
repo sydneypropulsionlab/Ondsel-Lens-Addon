@@ -2288,6 +2288,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
                     index, WorkspaceModel.FileItemRole
                 )
             fileName = file_item.name
+            self.shownDetailsKey = self.detailsKey(file_item)
             # self.currentModelId = None
             if file_item.is_folder:
                 self.showSelectionPanel([file_item])
@@ -2864,6 +2865,16 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.fileThumbnails = FileThumbnailProvider(self)
         self.fileThumbnails.updated.connect(self.fileThumbnailsUpdated)
 
+        # keyboard: arrows update the details, Enter opens, Backspace goes back
+        self.shownDetailsKey = None
+        self.keyboardDetailsTimer = QtCore.QTimer(self)
+        self.keyboardDetailsTimer.setSingleShot(True)
+        self.keyboardDetailsTimer.setInterval(150)
+        self.keyboardDetailsTimer.timeout.connect(self.showSelectedFileDetails)
+        self.fileKeyFilter = EventHandlerFilter(self.fileViewKeyPress, self)
+        for view in (self.form.fileList, self.form.fileGrid):
+            view.installEventFilter(self.fileKeyFilter)
+
         self.fileListRowDelegate = FileListRowDelegate(self.form.fileList)
         self.form.fileList.setItemDelegate(self.fileListRowDelegate)
 
@@ -3390,10 +3401,44 @@ class WorkspaceView(QtWidgets.QScrollArea):
         return [wsm.files[row] for row in rows if row < len(wsm.files)]
 
     def fileSelectionChanged(self, *args):
-        # A single selection is shown by the click handler
         items = self.selectedFileItems()
         if len(items) > 1:
             self.showSelectionPanel(items)
+        elif len(items) == 1:
+            # A click shows it right away; moving with the arrow keys shows it
+            # once the selection rests (no request to Lens for every key)
+            self.keyboardDetailsTimer.start()
+
+    def showSelectedFileDetails(self):
+        """Show the details of the selected file (keyboard navigation)."""
+        items = self.selectedFileItems()
+        if len(items) != 1 or self.detailsKey(items[0]) == self.shownDetailsKey:
+            return
+        self.fileListClicked(self.activeFileView().currentIndex())
+
+    @staticmethod
+    def detailsKey(file_item):
+        return (file_item.path, file_item.name)
+
+    def fileViewKeyPress(self, obj, event):
+        """Enter opens the selected file or folder, Backspace goes back."""
+        if event.type() != QtCore.QEvent.KeyPress or event.modifiers() not in (
+            QtCore.Qt.NoModifier,
+            QtCore.Qt.KeypadModifier,
+        ):
+            return False
+        view = self.activeFileView()
+        if event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+            index = view.currentIndex()
+            if index.isValid() and len(self.selectedFileItems()) == 1:
+                self.keyboardDetailsTimer.stop()
+                self.fileListDoubleClicked(index)
+                return True
+        elif event.key() == QtCore.Qt.Key_Backspace:
+            if self.current_workspace is not None:
+                self.backClicked()
+                return True
+        return False
 
     def createSelectionPanel(self):
         """Panel shown for several selected items or a folder."""
@@ -3749,6 +3794,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
 
     def showDetailsPlaceholder(self, message=DETAILS_PLACEHOLDER):
         """Keep the details pane in place (no jumping layout), with a hint."""
+        self.shownDetailsKey = None
         self.leaveMarkdownDetails()
         self.ensureDetailsPaneShown()
         self.hideSelectionPanel()
