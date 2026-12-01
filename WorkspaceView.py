@@ -885,12 +885,28 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.ondselIconLoggedOut = QIcon(
             Utils.icon_path + "OndselWorkbench-loggedout.svg"
         )
-        self.form.userBtn.setIconSize(QtCore.QSize(32, 32))
         self.form.userBtn.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
         self.form.userBtn.clicked.connect(self.form.userBtn.showMenu)
         self.form.backToStartBtn.hide()
+        self.moveUserButtonToTabBar()
 
         self.form.buttonBack.clicked.connect(self.backClicked)
+
+    def moveUserButtonToTabBar(self):
+        """The profile/user menu sits in the row of the tabs (left of them)
+        instead of in a row of its own: more room for the workspace."""
+        tabs = self.form.tabWidget
+        corner = QtWidgets.QWidget(tabs)
+        layout = QtWidgets.QHBoxLayout(corner)
+        layout.setContentsMargins(0, 0, 12, 0)
+        layout.setSpacing(0)
+        self.form.userBtn.setParent(corner)
+        self.form.userBtn.setIconSize(QtCore.QSize(20, 20))
+        self.form.userBtn.setAutoRaise(True)
+        layout.addWidget(self.form.userBtn, 0, QtCore.Qt.AlignVCenter)
+        tabs.setCornerWidget(corner, QtCore.Qt.TopLeftCorner)
+        corner.show()
+        self.form.UserDetails.hide()
 
     def initialize_tabs(self):
         tabWidget = self.form.tabWidget
