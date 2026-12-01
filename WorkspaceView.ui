@@ -638,7 +638,7 @@ SPDX-License-Identifier: LGPL-2.0-or-later
                  <item>
                   <widget class="QPushButton" name="makeActiveBtn">
                    <property name="toolTip">
-                    <string>Make the version that is on disk the active version on the server</string>
+                    <string>Make the selected version the active version on Lens</string>
                    </property>
                    <property name="text">
                     <string>Make active</string>

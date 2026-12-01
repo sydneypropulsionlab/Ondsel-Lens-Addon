@@ -32,6 +32,7 @@ import AddonManager
 
 import Utils
 import check_links
+import version_copies
 
 from DataModels import (
     WorkspaceListModel,
@@ -80,6 +81,7 @@ from components.choose_download_action_dialog import ChooseDownloadActionDialog
 from components.manage_profiles_dialog import ManageProfilesDialog
 from components.login_dialog import LoginDialog
 from components.delete_from_lens_dialog import DeleteFromLensDialog
+from components.open_version_dialog import OpenVersionDialog
 
 from models.profile import ProfileManager, Profile, get_files_path
 
@@ -111,6 +113,10 @@ logger = Utils.getLogger(__name__)
 
 MAX_LENGTH_BASE_FILENAME = 30
 MAX_LENGTH_WORKSPACE_NAME = 33
+# Where copies of older versions are saved ("" is the Lens cache folder) and
+# whether to ask every time
+VERSION_FOLDER_PARAM = "versionCopiesFolder"
+VERSION_ASK_PARAM = "versionCopiesAsk"
 ELLIPSES = "..."
 MAX_INT32 = (1 << 31) - 1
 SPLITTER_HANDLE_WIDTH = 8
@@ -758,6 +764,10 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.form.versionsView.doubleClicked.connect(
             lambda index: self.versionClicked(index.row())
         )
+        self.form.versionsView.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.form.versionsView.customContextMenuRequested.connect(
+            self.showVersionContextMenu
+        )
         self.setupWorkspaceLayout()
 
         self.linksDelegate = LinkListDelegate(self)
@@ -789,6 +799,13 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.form.makeActiveBtn.clicked.connect(self.makeActive)
 
         self.showDetailsPlaceholder()
+
+        try:  # copies of older versions that were not opened for a while
+            version_copies.remove_old_copies(
+                [d.FileName for d in FreeCAD.listDocuments().values()]
+            )
+        except Exception as e:
+            logger.debug(f"Could not clean up old version copies: {e}")
 
         explainText = cleandoc(
             """
@@ -1701,41 +1718,136 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.refreshModel()
             logger.error(f"Unknown error: {message}")
 
-    def versionClicked(self, row):
+    def versionClicked(self, row, chooseFolder=False):
+        """Open a version in FreeCAD without overwriting the local file.
+
+        - the version that is on disk opens the local file,
+        - the active version is downloaded into the workspace only when there
+          is no local file yet,
+        - any other version opens as a separate copy in the cache folder
+          (Part_v2024-05-12_1403.FCStd, see version_copies), next to the
+          local file.  A dialog asks where to save it (unless the user turned
+          that off); chooseFolder always shows the dialog.
+        """
         versionModel = self.form.versionsView.model()
         if not isinstance(versionModel, OndselVersionModel):
             return
-        indexVersion = versionModel.index(row, 0)
-
-        version = versionModel.data(indexVersion, role=QtCore.Qt.UserRole)
-        versionId = version["_id"]
-        wsm = self.currentWorkspaceModel
-
+        version = versionModel.data(versionModel.index(row, 0), QtCore.Qt.UserRole)
+        if version is None:
+            return
         fileItem = versionModel.fileItem
+        wsm = self.currentWorkspaceModel
+        localPath = fileItem.getPath()
+        localExists = os.path.isfile(localPath)
 
-        def refreshUI():
-            # assumes that wsm has refreshed
-            newFileItem = wsm.getFileItemFileId(fileItem.serverFileDict["_id"])
-            versionModel.refreshModel(newFileItem)
-            self.selectVersionRow(versionModel.getCurrentIndex())
-            self.form.makeActiveBtn.setVisible(versionModel.canBeMadeActive())
-            self.updateFileStatusLabel(newFileItem)
-            return newFileItem
+        if localExists and versionModel.isOnDisk(version):
+            self.openOrActivate(localPath)
+            return
 
-        def trySetVersion():
-            if versionId == versionModel.onDiskVersionId:
-                logger.info("This version has already been downloaded")
-            else:
-                # the download will refresh the wsm, so refresh the UI
-                if self.downloadVersion(fileItem, version):
-                    refreshedFileItem = refreshUI()
-                    self.restoreFile(refreshedFileItem.getPath())
-                    self.updateThumbnail(refreshedFileItem)
-                else:
-                    refreshUI()
+        if not localExists and versionModel.isActive(version):
+
+            def tryDownload():
+                wsm.downloadFile(fileItem)  # refreshes wsm
+                self.refreshVersionDetails(versionModel, fileItem)
+                self.openOrActivate(localPath)
+
+            with wait_cursor():
+                self.handle_api_call(tryDownload, "Failed to download the file.")
+            return
+
+        p = Utils.get_param_group()
+        folder = p.GetString(VERSION_FOLDER_PARAM, "")
+
+        def openCopyIfOpen(folder):
+            """A copy that is open already is shown as it is (it may have
+            changes)."""
+            copyPath = version_copies.version_copy_path(fileItem.name, version, folder)
+            if self.findOpenDocument(copyPath) is None:
+                return False
+            self.openOrActivate(copyPath)
+            return True
+
+        if not chooseFolder and (openCopyIfOpen("") or openCopyIfOpen(folder)):
+            return
+
+        if chooseFolder or p.GetBool(VERSION_ASK_PARAM, True):
+            dialog = OpenVersionDialog(
+                fileItem.name,
+                version,
+                versionModel.versionDate(version),
+                folder,
+                getattr(wsm, "path", ""),
+                p.GetBool(VERSION_ASK_PARAM, True),
+                self,
+            )
+            if dialog.exec_() != QtWidgets.QDialog.Accepted:
+                return
+            folder = dialog.folder()
+            p.SetString(VERSION_FOLDER_PARAM, folder)
+            p.SetBool(VERSION_ASK_PARAM, dialog.askEveryTime())
+            if openCopyIfOpen(folder):
+                return
+
+        def tryOpenCopy():
+            try:
+                path = version_copies.download_version_copy(
+                    self.api,
+                    fileItem.name,
+                    version,
+                    os.path.dirname(localPath),
+                    folder,
+                )
+            except OSError as e:
+                QMessageBox.warning(
+                    self, "Open version", f"Could not save the version: {e}"
+                )
+                return
+            self.openOrActivate(path)
 
         with wait_cursor():
-            self.handle_api_call(trySetVersion, "Failed to download version.")
+            self.handle_api_call(tryOpenCopy, "Failed to download the version.")
+
+    def refreshVersionDetails(self, versionModel, fileItem):
+        """After the file changed on disk or on Lens (wsm has refreshed)."""
+        wsm = self.currentWorkspaceModel
+        newFileItem = wsm.getFileItemFileId(fileItem.serverFileDict["_id"])
+        if newFileItem is None:
+            return None
+        versionModel.fileItem = newFileItem
+        versionModel.refreshModel(newFileItem)
+        self.currentDetailsFileItem = newFileItem
+        self.selectVersionRow(versionModel.getCurrentIndex())
+        self.updateFileStatusLabel(newFileItem)
+        self.updateThumbnail(newFileItem)
+        return newFileItem
+
+    def findOpenDocument(self, path):
+        """The FreeCAD document that has path as its file, or None."""
+        wanted = os.path.normcase(os.path.abspath(path))
+        for doc in FreeCAD.listDocuments().values():
+            file_name = getattr(doc, "FileName", "")
+            if file_name and os.path.normcase(os.path.abspath(file_name)) == wanted:
+                return doc
+        return None
+
+    def openOrActivate(self, path):
+        """Open a file in FreeCAD, or bring its tab to the front when it is
+        open already (keeping unsaved changes)."""
+        doc = self.findOpenDocument(path)
+        if doc is None:
+            self.tryOpenPathFile(path)
+            return
+        FreeCAD.setActiveDocument(doc.Name)
+        try:
+            mdi = FreeCADGui.getMainWindow().findChild(QtWidgets.QMdiArea)
+            for window in mdi.subWindowList() if mdi else []:
+                widget = window.widget() or window
+                title = widget.windowTitle().replace("[*]", "")
+                if title == doc.Label or title.startswith(doc.Label + " : "):
+                    mdi.setActiveSubWindow(window)
+                    break
+        except Exception as e:  # best effort, the document is active anyway
+            logger.debug(f"Could not show the tab of {path}: {e}")
 
     def get_local_pixmap(self, path, file_name) -> QPixmap:
         return Utils.extract_thumbnail(f"{path}/{file_name}")
@@ -1913,7 +2025,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
                 version_model = OndselVersionModel(modelId, self.api, file_item)
                 self.form.viewOnlineBtn.setVisible(True)
                 self.form.linkDetails.setVisible(True)
-                self.form.makeActiveBtn.setVisible(version_model.canBeMadeActive())
+                # the Make active button follows the selected version
 
             self.handle_api_call(tryInitModels, "")
         else:
@@ -2061,6 +2173,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         ):
             self.form.versionMessage.clear()
             self.form.openVersionBtn.setEnabled(False)
+            self.form.makeActiveBtn.setVisible(False)
             return
 
         version = model.data(model.index(current.row(), 0), QtCore.Qt.UserRole)
@@ -2077,8 +2190,14 @@ class WorkspaceView(QtWidgets.QScrollArea):
             header += f" &nbsp;·&nbsp; <i>{status}</i>"
         self.form.versionMessage.setHtml(f"<p>{header}</p><p>{message}</p>")
 
-        # Opening the version that is already on disk does nothing
-        self.form.openVersionBtn.setEnabled(not model.isOnDisk(version))
+        # Any version can be opened: the one on disk opens the local file,
+        # others open as a separate copy
+        self.form.openVersionBtn.setEnabled(True)
+        self.form.makeActiveBtn.setVisible(not model.isActive(version))
+        self.form.makeActiveBtn.setToolTip(
+            f"Make the selected version ({model.versionDate(version)}) the "
+            "active version on Lens"
+        )
 
         if not getattr(self, "programmaticVersionSelection", False):
             self.showVersionThumbnail(model, version)
@@ -2176,10 +2295,32 @@ class WorkspaceView(QtWidgets.QScrollArea):
         painter.end()
         return result
 
-    def openSelectedVersion(self):
+    def openSelectedVersion(self, chooseFolder=False):
         index = self.form.versionsView.currentIndex()
         if index.isValid():
-            self.versionClicked(index.row())
+            self.versionClicked(index.row(), chooseFolder)
+
+    def showVersionContextMenu(self, pos):
+        view = self.form.versionsView
+        model = view.model()
+        index = view.indexAt(pos)
+        if not isinstance(model, OndselVersionModel) or not index.isValid():
+            return
+        view.setCurrentIndex(index)
+        version = model.data(model.index(index.row(), 0), QtCore.Qt.UserRole)
+        menu = QtWidgets.QMenu(view)
+        menu.addAction("Open", lambda: self.openSelectedVersion())
+        chooseAction = menu.addAction(
+            "Open in…", lambda: self.openSelectedVersion(chooseFolder=True)
+        )
+        # the version on disk opens the local file, there is nothing to save
+        chooseAction.setEnabled(
+            not (model.isOnDisk(version) and os.path.isfile(model.fileItem.getPath()))
+        )
+        menu.addSeparator()
+        activeAction = menu.addAction("Make active", self.makeActive)
+        activeAction.setEnabled(not model.isActive(version))
+        menu.exec_(view.viewport().mapToGlobal(pos))
 
     def updateFileStatusLabel(self, file_item):
         """Show the sync status and modified date under the file name."""
@@ -3003,11 +3144,23 @@ class WorkspaceView(QtWidgets.QScrollArea):
         """'Open selected version' sits in the corner of the tab bar, so the
         message box can reach the bottom, level with the file list."""
         tabs = self.form.detailsTabs
-        button = QtWidgets.QPushButton("Open selected version", tabs)
+        button = QtWidgets.QToolButton(tabs)
+        button.setText("Open selected version")
+        button.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
+        button.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
         button.setToolTip(
-            "Download the selected version and open it (same as double-clicking it)"
+            "Open the selected version in FreeCAD (same as double-clicking it).\n"
+            "Versions other than your local file open as a separate copy, "
+            "so your local file is not replaced.\n"
+            "Use the arrow to choose where the copy is saved."
         )
-        button.clicked.connect(self.openSelectedVersion)
+        menu = QtWidgets.QMenu(button)
+        menu.addAction(
+            "Open selected version in…",
+            lambda: self.openSelectedVersion(chooseFolder=True),
+        )
+        button.setMenu(menu)
+        button.clicked.connect(lambda: self.openSelectedVersion())
         self.form.openVersionBtn = button
         tabs.setCornerWidget(button, QtCore.Qt.TopRightCorner)
         # only meaningful on the Versions tab
@@ -4192,24 +4345,85 @@ class WorkspaceView(QtWidgets.QScrollArea):
             logger.debug(f"Opening {url}")
         self.open_url(url)
 
+    def selectedVersion(self):
+        model = self.form.versionsView.model()
+        index = self.form.versionsView.currentIndex()
+        if not isinstance(model, OndselVersionModel) or not index.isValid():
+            return None
+        return model.data(model.index(index.row(), 0), QtCore.Qt.UserRole)
+
+    def askReplaceLocalWithVersion(self, versionModel, version):
+        """Making another version active: also make the local file that
+        version?  Returns True (replace), False (keep) or None (cancel)."""
+        fileItem = versionModel.fileItem
+        name = fileItem.name
+        localChanges = versionModel.onDiskVersionId is None
+        isOpen = self.findOpenDocument(fileItem.getPath()) is not None
+
+        details = [
+            f"Your local {name} is a different version. Replace it with this "
+            "version as well, so it matches the active version?"
+        ]
+        if localChanges:
+            details.append(
+                "Your local file has changes that are not on Lens. They are "
+                "lost if you replace it."
+            )
+        if isOpen:
+            details.append(
+                f"{name} is open in FreeCAD and will be reloaded (unsaved "
+                "changes are lost)."
+            )
+        details.append(
+            "If you keep it, your local file no longer matches the active "
+            "version, and uploading it makes it the active version again."
+        )
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Make version active")
+        box.setIcon(QMessageBox.Question)
+        box.setText(
+            f"Make the version of {versionModel.versionDate(version)} the "
+            "active version on Lens?"
+        )
+        box.setInformativeText("\n\n".join(details))
+        replaceBtn = box.addButton("Replace local file", QMessageBox.AcceptRole)
+        keepBtn = box.addButton("Keep local file", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(keepBtn if (localChanges or isOpen) else replaceBtn)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked is replaceBtn:
+            return True
+        if clicked is keepBtn:
+            return False
+        return None
+
     def makeActive(self):
+        """Make the selected version the active version on Lens."""
         versionModel = self.form.versionsView.model()
-        if not isinstance(versionModel, OndselVersionModel):
+        version = self.selectedVersion()
+        if version is None or versionModel.isActive(version):
             return
         fileItem = versionModel.fileItem
         fileId = fileItem.serverFileDict["_id"]
-        versionId = versionModel.getCurrentVersionId()
         wsm = self.currentWorkspaceModel
+        localPath = fileItem.getPath()
+
+        replaceLocal = False
+        if os.path.isfile(localPath) and not versionModel.isOnDisk(version):
+            replaceLocal = self.askReplaceLocalWithVersion(versionModel, version)
+            if replaceLocal is None:
+                return
 
         def trySetVersion():
-            self.api.setVersionActive(fileId, versionId)
-            # refresh the models
-            wsm.refreshModel()
-            newFileItem = wsm.getFileItemFileId(fileItem.serverFileDict["_id"])
-            versionModel.refreshModel(newFileItem)
-            self.selectVersionRow(versionModel.getCurrentIndex())
-            self.form.makeActiveBtn.setVisible(versionModel.canBeMadeActive())
-            self.updateFileStatusLabel(newFileItem)
+            self.api.setVersionActive(fileId, version["_id"])
+            if replaceLocal:
+                wsm.downloadVersion(fileItem, version)  # refreshes wsm
+                self.restoreFile(localPath)
+            else:
+                wsm.refreshModel()
+            self.refreshVersionDetails(versionModel, fileItem)
 
         with wait_cursor():
             self.handle_api_call(trySetVersion, "Setting active version failed.")
