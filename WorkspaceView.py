@@ -79,6 +79,7 @@ from views.search_results_view import SearchResultsView
 from components.choose_download_action_dialog import ChooseDownloadActionDialog
 from components.manage_profiles_dialog import ManageProfilesDialog
 from components.login_dialog import LoginDialog
+from components.delete_from_lens_dialog import DeleteFromLensDialog
 
 from models.profile import ProfileManager, Profile, get_files_path
 
@@ -2279,6 +2280,128 @@ class WorkspaceView(QtWidgets.QScrollArea):
             return True
         return answer != QMessageBox.No
 
+    @staticmethod
+    def serverFileId(file_item):
+        """The id of a file on Lens, or None (folders and local-only files)."""
+        if file_item.is_folder:
+            return None
+        return (file_item.serverFileDict or {}).get("_id")
+
+    @staticmethod
+    def serverFolderId(file_item):
+        """The id of a folder on Lens, or None (files and local-only folders)."""
+        if not file_item.is_folder:
+            return None
+        return (file_item.serverFileDict or {}).get("_id")
+
+    def openInFreeCAD(self, paths, folders=()):
+        """The names of open documents that are one of paths or inside one of
+        folders."""
+        norm = lambda path: os.path.normcase(os.path.abspath(path))  # noqa: E731
+        wanted = {norm(path) for path in paths}
+        roots = [norm(folder) + os.sep for folder in folders]
+        names = []
+        for doc in FreeCAD.listDocuments().values():
+            file_name = getattr(doc, "FileName", "")
+            if not file_name:
+                continue
+            path = norm(file_name)
+            if path in wanted or any(path.startswith(root) for root in roots):
+                names.append(os.path.basename(file_name))
+        return names
+
+    def deleteFromLens(self, items):
+        """Delete files from the server after an explicit confirmation, and
+        optionally the local copies too."""
+        wsm = self.currentWorkspaceModel
+        files = [item for item in items if self.serverFileId(item)]
+        folders = [item for item in items if self.serverFolderId(item)]
+        if wsm is None or not (files or folders):
+            return
+        base = wsm.getFullPath()
+        folder_path = lambda item: Utils.joinPath(base, item.name)  # noqa: E731
+        local_files = [item for item in files if os.path.isfile(item.getPath())]
+        local_folders = [item for item in folders if os.path.isdir(folder_path(item))]
+
+        # what the folders contain on Lens and on this computer
+        contents = ""
+        if folders:
+            with wait_cursor():
+                try:
+                    counts = [
+                        wsm.scanServerFolder(self.serverFolderId(folder))
+                        for folder in folders
+                    ]
+                    n_files = sum(c[0] for c in counts)
+                    n_folders = sum(c[1] for c in counts)
+                    contents = plural(n_files, "file")
+                    if n_folders:
+                        contents += f" in {plural(n_folders, 'sub folder')}"
+                except Exception as e:
+                    logger.warn(f"Could not list the folder on Lens: {e}")
+        local_text = None
+        if local_folders:
+            inside = sum(count_local_files(folder_path(f)) for f in local_folders)
+            local_text = (
+                "Also delete the local "
+                + ("folder" if len(local_folders) == 1 else "folders")
+                + f" on this computer ({plural(inside, 'file')})"
+            )
+
+        dialog = DeleteFromLensDialog(
+            [item.name + ("/" if item.is_folder else "") for item in files + folders],
+            len(local_files) + len(local_folders),
+            self.openInFreeCAD(
+                [item.getPath() for item in local_files],
+                [folder_path(item) for item in local_folders],
+            ),
+            self,
+            contents=contents,
+            local_text=local_text,
+            has_folders=bool(folders),
+        )
+        if dialog.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        delete_local = dialog.deleteLocal()
+
+        failed = []
+        deleted = 0
+        with wait_cursor():
+            for folder in folders:
+                problems = []
+                deleted += wsm.deleteServerFolder(
+                    self.serverFolderId(folder), folder.name, problems
+                )
+                failed.extend(f"{path}: {error}" for path, error in problems)
+                if not problems and delete_local and os.path.isdir(folder_path(folder)):
+                    try:
+                        shutil.rmtree(folder_path(folder))
+                    except OSError as e:
+                        failed.append(f"{folder.name}/ (local folder): {e}")
+            for item in files:
+                try:
+                    wsm.apiClient.deleteFile(self.serverFileId(item))
+                    deleted += 1
+                except Exception as e:
+                    logger.warn(f"Could not delete {item.name} from Lens: {e}")
+                    failed.append(f"{item.name}: {e}")
+                    continue
+                if delete_local and os.path.isfile(item.getPath()):
+                    try:
+                        os.remove(item.getPath())
+                    except OSError as e:
+                        failed.append(f"{item.name} (local copy): {e}")
+            self.handle_api_call(wsm.refreshModel, "")
+        self.refreshSearchIndex()
+        self.showDetailsPlaceholder()
+        if failed:
+            QMessageBox.warning(
+                self,
+                "Delete from Lens",
+                f"Deleted {plural(deleted, 'file')} from Lens.\n\n"
+                "These could not be deleted:\n" + "\n".join(failed),
+            )
+
     def rerenderOnLens(self, file_item):
         model_id = file_item.getModelId()
         file_id = (file_item.serverFileDict or {}).get("_id")
@@ -3699,7 +3822,12 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.is_connected() and file_item.getModelId() is not None
         )
         menu.addSeparator()
-        deleteAction = menu.addAction("Delete File")
+        deleteAction = menu.addAction("Delete Local Copy")
+        deleteAction.setEnabled(os.path.exists(file_item.getPath()))
+        deleteLensAction = menu.addAction("Delete from Lens\u2026")
+        deleteLensAction.setEnabled(
+            self.is_connected() and bool(self.serverFileId(file_item))
+        )
         if self.is_connected():
             if file_item.status == FileStatus.SERVER_ONLY:
                 uploadAction.setEnabled(False)
@@ -3727,6 +3855,8 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.rerenderOnLens(file_item)
         elif action == revealAction:
             Utils.reveal_in_file_manager(file_item.getPath())
+        elif action == deleteLensAction:
+            self.deleteFromLens([file_item])
 
     # ####
     # Uploading files (initial commit or updating a version
@@ -3820,7 +3950,11 @@ class WorkspaceView(QtWidgets.QScrollArea):
         uploadAction = menu.addAction("Upload Folder to Lens")
         uploadAction.setEnabled(self.is_connected())
         menu.addSeparator()
-        deleteAction = menu.addAction("Delete Directory")
+        deleteAction = menu.addAction("Delete Empty Folder")
+        deleteLensAction = menu.addAction("Delete Folder from Lens\u2026")
+        deleteLensAction.setEnabled(
+            self.is_connected() and bool(self.serverFolderId(fileItem))
+        )
 
         action = menu.exec_(self.activeFileView().viewport().mapToGlobal(pos))
         if action == deleteAction:
@@ -3829,6 +3963,8 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.uploadItems([fileItem])
         elif action == revealAction:
             Utils.reveal_in_file_manager(folderPath)
+        elif action == deleteLensAction:
+            self.deleteFromLens([fileItem])
 
     def showMultiSelectionContextMenu(self, items, pos):
         menu = QtGui.QMenu()
@@ -3837,9 +3973,21 @@ class WorkspaceView(QtWidgets.QScrollArea):
             f"Upload {plural(count, 'item')} to Lens" if count else "Nothing to upload"
         )
         uploadAction.setEnabled(bool(count) and self.is_connected())
+        menu.addSeparator()
+        on_lens = [
+            item
+            for item in items
+            if self.serverFileId(item) or self.serverFolderId(item)
+        ]
+        deleteLensAction = menu.addAction(
+            f"Delete {plural(len(on_lens), 'item')} from Lens\u2026"
+        )
+        deleteLensAction.setEnabled(bool(on_lens) and self.is_connected())
         action = menu.exec_(self.activeFileView().viewport().mapToGlobal(pos))
         if action == uploadAction:
             self.uploadItems(items)
+        elif action == deleteLensAction:
+            self.deleteFromLens(on_lens)
 
     def showFileContextMenu(self, pos):
         index = self.activeFileView().indexAt(pos)

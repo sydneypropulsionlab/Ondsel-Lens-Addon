@@ -884,6 +884,59 @@ class ServerWorkspaceModel(WorkspaceModel):
         return {k: self.workspace[k] for k in ("_id", "name", "refName", "open")}
 
     # ####
+    # Deleting folders on the server (recursively)
+    # ####
+
+    def scanServerFolder(self, directoryId):
+        """(files, sub folders) in a server folder, counted recursively.
+
+        raises APIClientException
+        """
+        files = folders = 0
+        pending = [directoryId]
+        while pending:
+            listing = self.apiClient.getDirectory(pending.pop())
+            files += len(listing.get("files", []))
+            subfolders = listing.get("directories", [])
+            folders += len(subfolders)
+            pending.extend(d["_id"] for d in subfolders)
+        return files, folders
+
+    def deleteServerFolder(self, directoryId, name, failures):
+        """Delete a server folder with everything in it: files first, then the
+        deepest folders, then the folder itself.  A folder is only deleted when
+        everything inside could be deleted.  Failures are appended to failures as
+        (path, error).  Returns the number of files deleted.
+        """
+        deleted = 0
+        complete = True
+        try:
+            listing = self.apiClient.getDirectory(directoryId)
+        except Exception as e:
+            failures.append((name + "/", str(e)))
+            return 0
+        for fileDict in listing.get("files", []):
+            try:
+                self.apiClient.deleteFile(fileDict["_id"])
+                deleted += 1
+            except Exception as e:
+                failures.append((f"{name}/{fileDict.get('custFileName')}", str(e)))
+                complete = False
+        for dirDict in listing.get("directories", []):
+            before = len(failures)
+            deleted += self.deleteServerFolder(
+                dirDict["_id"], f"{name}/{dirDict['name']}", failures
+            )
+            if len(failures) > before:
+                complete = False
+        if complete:
+            try:
+                self.apiClient.deleteDirectory(directoryId)
+            except Exception as e:
+                failures.append((name + "/", str(e)))
+        return deleted
+
+    # ####
     # Uploading folders (recursively)
     # ####
 
