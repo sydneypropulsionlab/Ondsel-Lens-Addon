@@ -82,6 +82,7 @@ from components.manage_profiles_dialog import ManageProfilesDialog
 from components.login_dialog import LoginDialog
 from components.delete_from_lens_dialog import DeleteFromLensDialog
 from components.open_version_dialog import OpenVersionDialog
+from components.make_active_dialog import MakeActiveDialog
 
 from models.profile import ProfileManager, Profile, get_files_path
 
@@ -4378,51 +4379,17 @@ class WorkspaceView(QtWidgets.QScrollArea):
         return model.data(model.index(index.row(), 0), QtCore.Qt.UserRole)
 
     def askReplaceLocalWithVersion(self, versionModel, version):
-        """Making another version active: also make the local file that
-        version?  Returns True (replace), False (keep) or None (cancel)."""
+        """Making another version active replaces the local file with that
+        version.  Returns True to go ahead, None when cancelled."""
         fileItem = versionModel.fileItem
-        name = fileItem.name
-        localChanges = versionModel.onDiskVersionId is None
-        isOpen = self.findOpenDocument(fileItem.getPath()) is not None
-
-        details = [
-            f"Your local {name} is a different version. Replace it with this "
-            "version as well, so it matches the active version?"
-        ]
-        if localChanges:
-            details.append(
-                "Your local file has changes that are not on Lens. They are "
-                "lost if you replace it."
-            )
-        if isOpen:
-            details.append(
-                f"{name} is open in FreeCAD and will be reloaded (unsaved "
-                "changes are lost)."
-            )
-        details.append(
-            "If you keep it, your local file no longer matches the active "
-            "version, and uploading it makes it the active version again."
+        dialog = MakeActiveDialog(
+            fileItem.name,
+            versionModel.versionDate(version),
+            local_changes=versionModel.onDiskVersionId is None,
+            is_open=self.findOpenDocument(fileItem.getPath()) is not None,
+            parent=self,
         )
-
-        box = QMessageBox(self)
-        box.setWindowTitle("Make version active")
-        box.setIcon(QMessageBox.Question)
-        box.setText(
-            f"Make the version of {versionModel.versionDate(version)} the "
-            "active version on Lens?"
-        )
-        box.setInformativeText("\n\n".join(details))
-        replaceBtn = box.addButton("Replace local file", QMessageBox.AcceptRole)
-        keepBtn = box.addButton("Keep local file", QMessageBox.AcceptRole)
-        box.addButton(QMessageBox.Cancel)
-        box.setDefaultButton(keepBtn if (localChanges or isOpen) else replaceBtn)
-        box.exec_()
-        clicked = box.clickedButton()
-        if clicked is replaceBtn:
-            return True
-        if clicked is keepBtn:
-            return False
-        return None
+        return True if dialog.exec_() == QtWidgets.QDialog.Accepted else None
 
     def makeActive(self):
         """Make the selected version the active version on Lens."""
