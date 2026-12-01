@@ -115,7 +115,7 @@ from Utils import wait_cursor
 logger = Utils.getLogger(__name__)
 
 MAX_LENGTH_BASE_FILENAME = 30
-MAX_LENGTH_WORKSPACE_NAME = 33
+MAX_LENGTH_WORKSPACE_NAME = 80
 MARGIN_HEADER = 8
 # Where copies of older versions are saved ("" is the Lens cache folder) and
 # whether to ask every time
@@ -420,6 +420,41 @@ def make_search_icon(color):
     painter.drawLine(QtCore.QPointF(18.5, 18.5), QtCore.QPointF(26, 26))
     painter.end()
     return QIcon(pixmap)
+
+
+def make_back_icon(color):
+    """A chevron pointing left in the theme's text color."""
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    pen = QtGui.QPen(color, 3.5)
+    pen.setCapStyle(QtCore.Qt.RoundCap)
+    pen.setJoinStyle(QtCore.Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.drawPolyline(
+        QtGui.QPolygonF(
+            [QtCore.QPointF(20, 6), QtCore.QPointF(10, 16), QtCore.QPointF(20, 26)]
+        )
+    )
+    painter.end()
+    return QIcon(pixmap)
+
+
+BACK_BUTTON_STYLE = """
+QToolButton {
+    border: 1px solid rgba(127, 127, 127, 90);
+    border-radius: 6px;
+    padding: 4px 14px 4px 8px;
+    background-color: rgba(127, 127, 127, 25);
+    font-weight: 600;
+}
+QToolButton:hover {
+    background-color: rgba(127, 127, 127, 60);
+    border-color: rgba(127, 127, 127, 150);
+}
+QToolButton:pressed { background-color: rgba(127, 127, 127, 95); }
+"""
 
 
 def make_view_icon(kind, color):
@@ -964,6 +999,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.moveUserButtonToTabBar()
 
         self.form.buttonBack.clicked.connect(self.backClicked)
+        self.setupBackButton()
 
     def moveUserButtonToTabBar(self):
         """The profile/user menu sits in the row of the tabs (left of them)
@@ -1675,6 +1711,47 @@ class WorkspaceView(QtWidgets.QScrollArea):
                 # wsm has refreshed
             self.tryOpenPathFile(pathFile)
 
+    def setupBackButton(self):
+        """A clear "Back" button; Alt+Left and the mouse's back button work
+        too."""
+        button = self.form.buttonBack
+        button.setText("Back")
+        button.setIcon(make_back_icon(self.palette().color(QtGui.QPalette.ButtonText)))
+        button.setIconSize(QtCore.QSize(16, 16))
+        button.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        button.setMinimumHeight(32)
+        button.setCursor(QtCore.Qt.PointingHandCursor)
+        button.setStyleSheet(BACK_BUTTON_STYLE)
+
+        QShortcut = getattr(QtWidgets, "QShortcut", None) or QtGui.QShortcut
+        self.backShortcut = QShortcut(QtGui.QKeySequence("Alt+Left"), self.form)
+        self.backShortcut.activated.connect(self.backClicked)
+
+        def mouseBack(obj, event):
+            if (
+                event.type() == QtCore.QEvent.MouseButtonPress
+                and event.button() == QtCore.Qt.BackButton
+                and self.current_workspace is not None
+            ):
+                self.backClicked()
+                return True
+            return False
+
+        self.mouseBackFilter = EventHandlerFilter(mouseBack, self)
+        for name in ("fileList", "fileGrid", "searchResults", "searchGrid"):
+            view = getattr(self.form, name, None)
+            if view is not None:
+                view.viewport().installEventFilter(self.mouseBackFilter)
+
+        # a bit bigger than the rest of the UI (style sheet: FreeCAD's theme
+        # overrides fonts set with setFont)
+        size = QtWidgets.QApplication.font().pointSizeF()
+        size = round((size if size > 0 else 9) * 1.2, 1)
+        self.form.workspaceNameLabel.setStyleSheet(
+            f"font-size: {size}pt; font-weight: 600;"
+        )
+        self.form.workspaceNameLabel.setContentsMargins(6, 0, 0, 0)
+
     def setWorkspaceNameLabel(self):
         wsm = self.currentWorkspaceModel
         workspacePath = wsm.getWorkspacePath()
@@ -1684,7 +1761,14 @@ class WorkspaceView(QtWidgets.QScrollArea):
             workspacePath = (
                 workspacePath[:lengthPrefix] + ELLIPSES + workspacePath[-lengthSuffix:]
             )
-        self.form.workspaceNameLabel.setText(workspacePath)
+        self.form.workspaceNameLabel.setText(workspacePath.replace("/", "  ›  "))
+        self.form.workspaceNameLabel.setToolTip(wsm.getWorkspacePath())
+        parent = os.path.dirname(wsm.subPath) if wsm.subPath else None
+        if parent is None:
+            where = "all workspaces"
+        else:
+            where = os.path.basename(parent) or wsm.getWorkspacePath().split("/")[0]
+        self.form.buttonBack.setToolTip(f"Back to {where} (Alt+Left)")
 
     def fileListDoubleClicked(self, index):
         with wait_cursor():
