@@ -35,6 +35,7 @@ import check_links
 import version_copies
 
 from DataModels import (
+    CACHE_PATH,
     WorkspaceListModel,
     getBookmarkModel,
     ROLE_TYPE,
@@ -106,6 +107,7 @@ from PySide.QtCore import QByteArray
 from PySide.QtWidgets import QTreeView
 
 from WorkspaceListDelegate import WorkspaceListDelegate
+from workspace_images import WorkspaceImages
 
 from Utils import wait_cursor
 
@@ -114,6 +116,7 @@ logger = Utils.getLogger(__name__)
 
 MAX_LENGTH_BASE_FILENAME = 30
 MAX_LENGTH_WORKSPACE_NAME = 33
+MARGIN_HEADER = 8
 # Where copies of older versions are saved ("" is the Lens cache folder) and
 # whether to ask every time
 VERSION_FOLDER_PARAM = "versionCopiesFolder"
@@ -741,9 +744,79 @@ class WorkspaceView(QtWidgets.QScrollArea):
         self.form.workspaceListView.setModel(self.workspacesModel)
         self.workspacesModel.rowsInserted.connect(self.switch_view)
         self.workspacesModel.rowsRemoved.connect(self.switch_view)
+        self.workspacesModel.modelReset.connect(self.workspaceListChanged)
+        self.workspaceListChanged()
+
+    def workspaceListChanged(self):
+        """The list of workspaces (or the profile / login) changed."""
+        model = self.workspacesModel
+        count = model.rowCount() if model is not None else 0
+        if hasattr(self, "workspaceCountLabel"):
+            self.workspaceCountLabel.setText(
+                f"{count} workspace{'s' if count != 1 else ''}" if count else ""
+            )
+        if hasattr(self, "workspaceImages"):
+            profile = self.profile_manager.get_current_profile()
+            cache_dir = (
+                Utils.joinPath(Utils.joinPath(CACHE_PATH, profile.name), "workspace-images")
+                if profile
+                else None
+            )
+            self.workspaceImages.setProfile(cache_dir, self.api)
+            self.form.workspaceListView.viewport().update()
+
+    def setupWorkspaceCards(self):
+        """Workspaces as a grid of cards with a preview image."""
+        view = self.form.workspaceListView
+        self.workspaceImages = WorkspaceImages(self)
+        self.workspaceImages.updated.connect(view.viewport().update)
+        view.setViewMode(QtWidgets.QListView.IconMode)
+        view.setFlow(QtWidgets.QListView.LeftToRight)
+        view.setWrapping(True)
+        view.setResizeMode(QtWidgets.QListView.Adjust)
+        view.setMovement(QtWidgets.QListView.Static)
+        view.setUniformItemSizes(True)
+        view.setSpacing(0)
+        view.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        view.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+        view.verticalScrollBar().setSingleStep(24)
+        view.setMouseTracking(True)
+        view.viewport().setAttribute(QtCore.Qt.WA_Hover, True)
+        view.setFrameShape(QtWidgets.QFrame.NoFrame)
+        view.setStyleSheet(
+            "QListView { background: transparent; }"
+            "QListView::item, QListView::item:selected, QListView::item:hover"
+            " { background: transparent; border: none; }"
+        )
+        view.setContentsMargins(0, 0, 0, 0)
+
+        # header: title and count
+        header = QtWidgets.QWidget()
+        header.setObjectName("workspaceListHeader")
+        layout = QtWidgets.QHBoxLayout(header)
+        layout.setContentsMargins(MARGIN_HEADER, 4, MARGIN_HEADER, 0)
+        title = QtWidgets.QLabel("Workspaces")
+        title.setStyleSheet("font-size: 14pt; font-weight: 600;")
+        self.workspaceCountLabel = QtWidgets.QLabel()
+        self.workspaceCountLabel.setStyleSheet(f"color: {muted_color(self).name()};")
+        hint = QtWidgets.QLabel("Double-click a workspace to open it")
+        hint.setStyleSheet(f"color: {muted_color(self).name()};")
+        layout.addWidget(title)
+        layout.addSpacing(8)
+        layout.addWidget(self.workspaceCountLabel, 0, QtCore.Qt.AlignBottom)
+        layout.addStretch(1)
+        layout.addWidget(hint, 0, QtCore.Qt.AlignBottom)
+        self.workspaceListHeader = header
+        parent_layout = view.parentWidget().layout()
+        position = parent_layout.indexOf(view) if parent_layout is not None else -1
+        if position >= 0:
+            parent_layout.insertWidget(position, header)
+        else:
+            header.setParent(view.parentWidget())
 
     def setup_gui_for_anonymous(self):
-        self.workspacesDelegate = WorkspaceListDelegate(self)
+        self.setupWorkspaceCards()
+        self.workspacesDelegate = WorkspaceListDelegate(self, self.workspaceImages)
         self.form.workspaceListView.setItemDelegate(self.workspacesDelegate)
         self.form.workspaceListView.doubleClicked.connect(self.enterWorkspace)
         self.form.workspaceListView.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
@@ -1271,6 +1344,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.workspacesModel.removeWorkspaces()
         self.workspacesModel = None
         self.form.workspaceListView.setModel(self.workspacesModel)
+        self.workspaceListChanged()
         self.switch_view()
         self.form.workspaceNameLabel.setText("")
         self.showDetailsPlaceholder()
@@ -1476,14 +1550,19 @@ class WorkspaceView(QtWidgets.QScrollArea):
         isFileView = self.current_workspace is not None
         self.form.txtExplain.setVisible(False)
 
+        header = getattr(self, "workspaceListHeader", None)
         if isFileView:
             self.form.workspaceListView.setVisible(False)
+            if header is not None:
+                header.setVisible(False)
             self.form.WorkspaceDetails.setVisible(True)
             self.form.workspaceSplitter.setVisible(True)
         else:
             self.form.WorkspaceDetails.setVisible(False)
             self.form.workspaceSplitter.setVisible(False)
             self.form.workspaceListView.setVisible(True)
+            if header is not None:
+                header.setVisible(True)
 
     def backClicked(self):
         with wait_cursor():
