@@ -42,6 +42,7 @@ class WorkspaceListModel(QAbstractListModel):
         profile_name = kwargs.get("profile_name", None)
         self.api = kwargs["api"]
 
+        self.workspaces = []  # filled by refreshModel
         self.profiles = []
         if profile_name is None:
             self.workspaceListFile = None

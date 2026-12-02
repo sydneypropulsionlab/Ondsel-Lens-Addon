@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- STL file: a faceted cube on a page -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <path d="M60 16h100l48 48v170a8 8 0 0 1-8 8H60a8 8 0 0 1-8-8V24a8 8 0 0 1 8-8z" fill="#eef1f5" stroke="#5c6670" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M160 16v40a8 8 0 0 0 8 8h40" fill="#d5dbe3" stroke="#5c6670" stroke-width="8" stroke-linejoin="round"/>
+  <g stroke="#2c4a6e" stroke-width="4" stroke-linejoin="round">
+    <path d="M128 70l44 24v50l-44 24-44-24V94z" fill="#7fa7d4"/>
+    <path d="M84 94l44 24 44-24" fill="none"/>
+    <path d="M128 118v50" fill="none"/>
+    <path d="M84 94l44 24-44 26z" fill="#5f8cc0"/>
+    <path d="M172 94l-44 24 44 26z" fill="#9dbde2"/>
+    <path d="M128 70l44 24-44 24-44-24z" fill="#b9d1ec"/>
+  </g>
+  <rect x="78" y="186" width="100" height="40" rx="8" fill="#2c4a6e"/>
+  <text x="128" y="216" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" fill="#ffffff" text-anchor="middle">STL</text>
+</svg>

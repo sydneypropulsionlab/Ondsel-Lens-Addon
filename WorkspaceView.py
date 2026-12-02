@@ -53,7 +53,7 @@ from APIClient import (
     APICallResult,
     fancy_handle,
 )
-from file_thumbnails import FileThumbnailProvider, is_step
+from file_thumbnails import FileThumbnailProvider, is_rendered, is_stl
 from markdown_view import MarkdownView, find_readme, is_markdown
 from file_search import (
     WorkspaceSearchIndexer,
@@ -785,7 +785,8 @@ class WorkspaceView(QtWidgets.QScrollArea):
     def workspaceListChanged(self):
         """The list of workspaces (or the profile / login) changed."""
         model = self.workspacesModel
-        count = model.rowCount() if model is not None else 0
+        # the model has no list yet before its first refresh
+        count = len(getattr(model, "workspaces", None) or []) if model is not None else 0
         if hasattr(self, "workspaceCountLabel"):
             self.workspaceCountLabel.setText(
                 f"{count} workspace{'s' if count != 1 else ''}" if count else ""
@@ -797,7 +798,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
                 if profile
                 else None
             )
-            self.workspaceImages.setProfile(cache_dir, self.api)
+            self.workspaceImages.setProfile(cache_dir, getattr(self, "api", None))
             self.form.workspaceListView.viewport().update()
 
     def setupWorkspaceCards(self):
@@ -2048,18 +2049,20 @@ class WorkspaceView(QtWidgets.QScrollArea):
         file_name = fileItem.name
         path = self.currentWorkspaceModel.getFullPath()
         pixmap = self.get_local_pixmap(path, file_name)
-        # A local STEP file is rendered in the background; until then the
-        # thumbnail of Lens (if any) is shown
+        # A local STEP/STL file is rendered in the background; until then the
+        # thumbnail of Lens (if any) is shown.  Big or Lens only STL files get
+        # the STL icon.
         self.detailsThumbnailPending = None
         provider = getattr(self, "fileThumbnails", None)
+        is_local = os.path.isfile(Utils.joinPath(path, file_name))
         if (
             pixmap is None
             and provider is not None
-            and is_step(file_name)
-            and os.path.isfile(Utils.joinPath(path, file_name))
+            and is_rendered(file_name)
+            and (is_local or is_stl(file_name))
         ):
             pixmap = provider.pixmap(fileItem, path)
-            if pixmap is None:
+            if pixmap is None and is_local:
                 self.detailsThumbnailPending = (path, file_name)
         if pixmap is None:
             pixmap = self.get_server_pixmap(fileItem)

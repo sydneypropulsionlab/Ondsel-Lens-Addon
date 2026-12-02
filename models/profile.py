@@ -12,11 +12,20 @@ from dataclasses import dataclass, asdict, field
 
 from PySide.QtCore import QAbstractListModel, QModelIndex, Qt
 
+import FreeCAD
+
 import Utils
 
 from DataModels import CACHE_PATH
 
 PROFILE_FILE_NAME = "profile.json"
+
+# Profiles (server, login, files location) are kept in FreeCAD's user data
+# folder.  They used to be in CACHE_PATH, but FreeCAD's cache folder can be in
+# the system temp folder (Windows: AppData\Local\Temp), which the system
+# cleans up: profiles disappeared.  The cache folder still holds what can be
+# rebuilt (workspace lists, thumbnails, ...).
+PROFILES_PATH = Utils.joinPath(FreeCAD.getUserAppDataDir(), "Ondsel-Lens/profiles")
 
 logger = Utils.getLogger(__name__)
 
@@ -56,20 +65,39 @@ class ProfileManager:
         self.current_profile = None
 
     def find_profiles(self) -> List[Profile]:
+        self.migrate_profiles()
         profiles = []
-        cache_path = Utils.ensure_dir_exists(CACHE_PATH)
-        for entry in os.listdir(cache_path):
-            entry_path = os.path.join(cache_path, entry)
+        profiles_path = Utils.ensure_dir_exists(PROFILES_PATH)
+        for entry in sorted(os.listdir(profiles_path)):
+            entry_path = os.path.join(profiles_path, entry)
             if self.is_profile_dir(entry_path):
                 profile_file = os.path.join(entry_path, PROFILE_FILE_NAME)
-                with open(profile_file, "r") as f:
-                    profile_data = json.load(f)
-                    profile = Profile.from_json(profile_data)
-                    profiles.append(profile)
+                try:
+                    with open(profile_file, "r") as f:
+                        profiles.append(Profile.from_json(json.load(f)))
+                except (OSError, ValueError, TypeError) as e:
+                    logger.error(f"Could not read the profile {profile_file}: {e}")
         return profiles
 
-    def is_profile_dir(self, path: str) -> bool:
-        base = Path(os.path.normcase(os.path.abspath(CACHE_PATH)))
+    def migrate_profiles(self):
+        """Copy profiles from the old location (the cache folder) once."""
+        if not os.path.isdir(CACHE_PATH):
+            return
+        for entry in os.listdir(CACHE_PATH):
+            old_file = os.path.join(CACHE_PATH, entry, PROFILE_FILE_NAME)
+            new_dir = os.path.join(PROFILES_PATH, entry)
+            if os.path.isfile(old_file) and not os.path.exists(
+                os.path.join(new_dir, PROFILE_FILE_NAME)
+            ):
+                try:
+                    Utils.ensure_dir_exists(new_dir)
+                    shutil.copy2(old_file, new_dir)
+                    logger.info(f"Moved the Lens profile '{entry}' to {PROFILES_PATH}")
+                except OSError as e:
+                    logger.error(f"Could not move the profile '{entry}': {e}")
+
+    def is_profile_dir(self, path: str, base_path: str = None) -> bool:
+        base = Path(os.path.normcase(os.path.abspath(base_path or PROFILES_PATH)))
         p = Path(os.path.normcase(os.path.abspath(path)))
 
         try:
@@ -86,8 +114,10 @@ class ProfileManager:
 
     @staticmethod
     def is_valid_profile_name(name: str) -> bool:
-        return all(c.isalnum() or c in ("_", "-") for c in name) and not os.path.exists(
-            os.path.join(CACHE_PATH, name)
+        return (
+            all(c.isalnum() or c in ("_", "-") for c in name)
+            and not os.path.exists(os.path.join(CACHE_PATH, name))
+            and not os.path.exists(os.path.join(PROFILES_PATH, name))
         )
 
     def add_profile(self, profile: Profile):
@@ -95,6 +125,13 @@ class ProfileManager:
         self.write_profile(profile)
 
     def delete_profile_files(self, profile: Profile):
+        settings_dir = Path(PROFILES_PATH).resolve() / profile.name
+        if settings_dir.is_dir():
+            try:
+                shutil.rmtree(settings_dir)
+            except Exception as e:
+                logger.error(f"Failed to remove profile '{settings_dir}': {e}")
+
         cache_root = Path(CACHE_PATH).resolve()
         profile_dir = cache_root / profile.name
 
@@ -120,7 +157,7 @@ class ProfileManager:
             self.current_profile = None
 
     def write_profile(self, profile: Profile):
-        profile_dir = os.path.join(CACHE_PATH, profile.name)
+        profile_dir = os.path.join(PROFILES_PATH, profile.name)
         Utils.ensure_dir_exists(profile_dir)
         profile_file = os.path.join(profile_dir, PROFILE_FILE_NAME)
         with open(profile_file, "w") as f:

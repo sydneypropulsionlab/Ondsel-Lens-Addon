@@ -13,6 +13,8 @@ Sources:
   (reloaded whenever the file changes);
 - a local STEP file: rendered here (shaded, isometric view) from the shape
   read with FreeCAD's Part module, cached in <folder>/.thumbnails/local/;
+- a local STL file (up to 100 MB): its mesh rendered the same way; bigger
+  ones, and STL files only on Lens, get the STL icon;
 - a Markdown file: the Markdown icon;
 - a file only on the server: the thumbnail Lens generated, cached on disk per
   version in <folder>/.thumbnails/versions/<versionId>.png (versions never
@@ -21,6 +23,7 @@ Sources:
 
 import math
 import os
+import re
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -42,10 +45,30 @@ MARKDOWN_EXTENSIONS = (".md", ".markdown")
 STEP_RENDER_SIZE = 512
 STEP_MAX_BYTES = 200 * 1024 * 1024  # bigger STEP files are not rendered
 STEP_COLOR = (196, 202, 210)  # light steel grey
+STL_EXTENSIONS = (".stl",)
+STL_MAX_BYTES = 100 * 1024 * 1024  # bigger STL files get the STL icon
+TRIANGLE_CHUNK = 250_000  # triangles rendered at once (bounds the memory)
 
 
 def is_step(name):
     return name.lower().endswith(STEP_EXTENSIONS)
+
+
+def is_stl(name):
+    return name.lower().endswith(STL_EXTENSIONS)
+
+
+def is_rendered(name):
+    """Files whose thumbnail is rendered here from the 3D data."""
+    return is_step(name) or is_stl(name)
+
+
+def stl_icon():
+    if "stl" not in _type_icons:
+        _type_icons["stl"] = QIcon(
+            Utils.joinPath(Utils.mod_path, "Resources/icons/stl.svg")
+        )
+    return _type_icons["stl"]
 
 
 _type_icons = {}
@@ -83,6 +106,57 @@ def tessellate_step(path):
     if not triangles:
         return None
     return [(p.x, p.y, p.z) for p in points], triangles
+
+
+# ---- STL meshes
+
+_ASCII_VERTEX = re.compile(
+    rb"vertex\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)"
+)
+
+
+def read_stl(path):
+    """Points (3 per triangle) and triangles of a binary or ASCII STL file,
+    as numpy arrays, or None."""
+    import numpy as np
+
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        header = f.read(84)
+        if len(header) < 84:
+            return None
+        count = int.from_bytes(header[80:84], "little")
+        if size == 84 + 50 * count:  # binary (even if it starts with "solid")
+            record = np.dtype(
+                [("normal", "<f4", 3), ("vertices", "<f4", (3, 3)), ("attr", "<u2")]
+            )
+            data = np.fromfile(f, dtype=record, count=count)
+            points = data["vertices"].reshape(-1, 3)
+        else:
+            text = header + f.read()
+            values = _ASCII_VERTEX.findall(text)
+            if len(values) < 3:
+                return None
+            points = np.array(values, dtype=np.float32)
+            points = points[: len(points) // 3 * 3]
+    if not len(points):
+        return None
+    points = points[np.isfinite(points).all(axis=1)]
+    points = points[: len(points) // 3 * 3]
+    if not len(points):
+        return None
+    triangles = np.arange(len(points), dtype=np.int64).reshape(-1, 3)
+    return points, triangles
+
+
+def render_stl_png(path):
+    """PNG bytes of a rendered STL file, or None (too big, unreadable)."""
+    if os.path.getsize(path) > STL_MAX_BYTES:
+        return None
+    mesh = read_stl(path)
+    if mesh is None:
+        return None
+    return image_png_bytes(render_mesh_image(*mesh))
 
 
 # Isometric view like FreeCAD's: X to the lower left, Y to the lower right,
@@ -130,7 +204,9 @@ def render_mesh_image(points, triangles, size=STEP_RENDER_SIZE, color=STEP_COLOR
     try:
         import numpy  # noqa: F401
     except ImportError:
-        return render_mesh_image_painter(points, triangles, size, color)
+        return render_mesh_image_painter(
+            [tuple(p) for p in points], [tuple(t) for t in triangles], size, color
+        )
     return render_mesh_image_zbuffer(points, triangles, size, color)
 
 
@@ -149,24 +225,55 @@ def render_mesh_image_zbuffer(points, triangles, size, color):
     import numpy as np
 
     n = size * SUPERSAMPLE
-    view = np.array(_view_coordinates(points), dtype=np.float64)
+    # Points may be float32 (STL, saves memory), but everything is computed
+    # in float64 per chunk: float32 screen coordinates give stray slivers
+    points = np.asarray(points).reshape(-1, 3)
     tris = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
-    lo, hi = view[:, :2].min(axis=0), view[:, :2].max(axis=0)
+    axes = np.array([_RIGHT, _UP, _TOWARD], dtype=np.float64).T
+    lo = np.full(2, np.inf)
+    hi = np.full(2, -np.inf)
+    for start in range(0, len(points), 3 * TRIANGLE_CHUNK):
+        view = points[start : start + 3 * TRIANGLE_CHUNK].astype(np.float64) @ axes
+        lo = np.minimum(lo, view[:, :2].min(axis=0))
+        hi = np.maximum(hi, view[:, :2].max(axis=0))
     scale = n * 0.9 / max(float((hi - lo).max()), 1e-9)
     center = (lo + hi) / 2
-    screen = np.empty_like(view)
-    screen[:, 0] = (view[:, 0] - center[0]) * scale + n / 2
-    screen[:, 1] = n / 2 - (view[:, 1] - center[1]) * scale
-    screen[:, 2] = view[:, 2] * scale
 
+    zbuffer = np.full(n * n, -np.inf)
+    shadebuffer = np.zeros(n * n)
+    light = np.array(_LIGHT) / np.linalg.norm(_LIGHT)
+    for start in range(0, len(tris), TRIANGLE_CHUNK):
+        chunk = tris[start : start + TRIANGLE_CHUNK]
+        view = points[chunk.ravel()].astype(np.float64) @ axes  # 3 per triangle
+        screen = np.empty_like(view)
+        screen[:, 0] = (view[:, 0] - center[0]) * scale + n / 2
+        screen[:, 1] = n / 2 - (view[:, 1] - center[1]) * scale
+        screen[:, 2] = view[:, 2] * scale
+        local = np.arange(len(view), dtype=np.int64).reshape(-1, 3)
+        _rasterize(np, view, screen, local, light, n, zbuffer, shadebuffer)
+
+    covered = np.isfinite(zbuffer)
+    factor = np.where(covered, 0.3 + 0.7 * shadebuffer, 0)
+    pixels = np.zeros((n * n, 4), dtype=np.uint8)  # B, G, R, A
+    for channel, value in zip((2, 1, 0), color):
+        pixels[:, channel] = np.clip(value * factor + 20 * covered, 0, 255)
+    pixels[:, 3] = np.where(covered, 255, 0)
+    data = pixels.tobytes()
+    image = QImage(data, n, n, n * 4, QImage.Format_ARGB32).copy()
+    if SUPERSAMPLE > 1:
+        image = image.scaled(size, size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    return image
+
+
+def _rasterize(np, view, screen, tris, light, n, zbuffer, shadebuffer):
+    """Draw triangles into the depth and shade buffers."""
     # flat shading per triangle, lit on both sides
     a, b, c = view[tris[:, 0]], view[tris[:, 1]], view[tris[:, 2]]
     normals = np.cross(b - a, c - a)
     lengths = np.linalg.norm(normals, axis=1)
-    light = np.array(_LIGHT) / np.linalg.norm(_LIGHT)
     valid = lengths > 0
     shades = np.abs(normals[valid] @ light) / lengths[valid]
-    corners = screen[tris[valid]]  # (m, 3 corners, x/y/depth)
+    corners = screen[tris[valid]]  # (m, corners, x/y/depth)
 
     # depth as a plane over the screen: z = gx * x + gy * y + g0
     p0, p1, p2 = corners[:, 0], corners[:, 1], corners[:, 2]
@@ -185,8 +292,6 @@ def render_mesh_image_zbuffer(points, triangles, size, color):
     row1 = np.clip(np.floor(ys.max(axis=1) - 0.5), -1, n - 1).astype(np.int64)
     rows = np.maximum(row1 - row0 + 1, 0)
 
-    zbuffer = np.full(n * n, -np.inf)
-    shadebuffer = np.zeros(n * n)
     tri_ids = np.nonzero(rows)[0]
     for chunk in np.array_split(tri_ids, max(1, int(rows.sum() // 400_000) + 1)):
         if not len(chunk):
@@ -223,18 +328,6 @@ def render_mesh_image_zbuffer(points, triangles, size, color):
         np.maximum.at(zbuffer, flat, z)
         winner = z >= zbuffer[flat]
         shadebuffer[flat[winner]] = shades[pt[winner]]
-
-    covered = np.isfinite(zbuffer)
-    factor = np.where(covered, 0.3 + 0.7 * shadebuffer, 0)
-    pixels = np.zeros((n * n, 4), dtype=np.uint8)  # B, G, R, A
-    for channel, value in zip((2, 1, 0), color):
-        pixels[:, channel] = np.clip(value * factor + 20 * covered, 0, 255)
-    pixels[:, 3] = np.where(covered, 255, 0)
-    data = pixels.tobytes()
-    image = QImage(data, n, n, n * 4, QImage.Format_ARGB32).copy()
-    if SUPERSAMPLE > 1:
-        image = image.scaled(size, size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    return image
 
 
 def render_mesh_image_painter(points, triangles, size, color):
@@ -358,7 +451,7 @@ class FileThumbnailProvider(QObject):
         self.icons = {}  # key -> QIcon, or None if there is no thumbnail
         self.pending = set()
         self.executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
-        # STEP files are rendered one at a time (CPU and memory heavy)
+        # STEP/STL files are rendered one at a time (CPU and memory heavy)
         self.stepExecutor = ThreadPoolExecutor(max_workers=1)
         self._loaded.connect(self._onLoaded)
 
@@ -369,25 +462,32 @@ class FileThumbnailProvider(QObject):
         server_info = self.serverSource(file_item, folder)
         local_path = Utils.joinPath(folder, file_item.name)
         is_fcstd = Utils.is_freecad_document(file_item.name)
-        if (is_fcstd or is_step(file_item.name)) and os.path.isfile(local_path):
+        stl = is_stl(file_item.name)
+        if (is_fcstd or is_rendered(file_item.name)) and os.path.isfile(local_path):
             try:
                 mtime = os.path.getmtime(local_path)
+                size = os.path.getsize(local_path)
             except OSError:
                 return None
             # the modified time in the key reloads the thumbnail on changes
             key = ("local", local_path, mtime)
             if is_fcstd:
                 return {"key": key, "path": local_path}
+            if stl and size > STL_MAX_BYTES:
+                return {"key": ("type", "stl"), "type_icon": "stl"}
             cache = Utils.joinPath(folder, f".thumbnails/local/{file_item.name}.png")
             return {
                 "key": key,
                 "path": local_path,
-                "step": True,
+                "render": "stl" if stl else "step",
                 "cache": cache,
                 "cache_valid_after": mtime,
                 # Lens' thumbnail when this computer can't render the file
                 "fallback": server_info,
+                "type_icon_on_failure": "stl" if stl else None,
             }
+        if stl and not (server_info and server_info.get("url")):
+            return {"key": ("type", "stl"), "type_icon": "stl"}
         return server_info
 
     def serverSource(self, file_item, folder):
@@ -416,6 +516,11 @@ class FileThumbnailProvider(QObject):
         info = self.source(file_item, folder)
         if info is None:
             return None
+        if info.get("type_icon") or (
+            info.get("type_icon_on_failure")
+            and self.icons.get(info["key"]) is stl_icon()
+        ):
+            return stl_icon().pixmap(STEP_RENDER_SIZE, STEP_RENDER_SIZE)
         if self._cacheValid(info):
             pixmap = QPixmap(info["cache"])
             if not pixmap.isNull():
@@ -429,6 +534,8 @@ class FileThumbnailProvider(QObject):
         info = self.source(file_item, folder)
         if info is None:
             return None
+        if info.get("type_icon"):
+            return stl_icon()
         key = info["key"]
         if key in self.icons:
             return self.icons[key]
@@ -445,7 +552,7 @@ class FileThumbnailProvider(QObject):
             return None
 
         self.pending.add(key)
-        executor = self.stepExecutor if info.get("step") else self.executor
+        executor = self.stepExecutor if info.get("render") else self.executor
         executor.submit(self._load, info)
         return None
 
@@ -453,8 +560,10 @@ class FileThumbnailProvider(QObject):
         """Runs in a worker thread: only produces bytes."""
         data = None
         try:
-            if info.get("step"):
+            if info.get("render") == "step":
                 data = render_step_png(info["path"])
+            elif info.get("render") == "stl":
+                data = render_stl_png(info["path"])
             elif info.get("path"):
                 data = read_embedded_thumbnail(info["path"])
             elif info.get("url"):
@@ -483,7 +592,7 @@ class FileThumbnailProvider(QObject):
                     self.pending.add(key)
                     self.executor.submit(self._load, fallback)
                 return
-            self.icons[key] = None
+            self.icons[key] = stl_icon() if info.get("type_icon_on_failure") else None
         else:
             self.icons[key] = square_icon(pixmap)
             cache = info.get("cache")
