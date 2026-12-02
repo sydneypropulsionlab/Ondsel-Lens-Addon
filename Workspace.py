@@ -885,6 +885,23 @@ class ServerWorkspaceModel(WorkspaceModel):
         # raises APIClientException
 
         file_path = Utils.joinPath(self.getFullPath(), fileName)
+        return self.uploadPath(
+            file_path, fileName, self.currentDirectory[-1], fileId, message
+        )
+
+    def uploadPath(
+        self,
+        file_path,
+        fileName,
+        directory,
+        fileId=None,
+        message="Update from the Ondsel Lens addon",
+    ):
+        """Upload the file at file_path as fileName in a server folder
+        (directory: {"_id", "name"}).  A new version when fileId is given.
+
+        raises APIClientException
+        """
         # Only FreeCAD documents can link to other documents (STEP, STL, ... can't
         # be read by the link check)
         if (
@@ -908,7 +925,7 @@ class ServerWorkspaceModel(WorkspaceModel):
 
         self.apiClient.uploadFileToServer(uniqueName, file_path)
 
-        currentDir = self.currentDirectory[-1]
+        currentDir = directory
         workspace = self.summarizeWorkspace()
 
         modelId = None

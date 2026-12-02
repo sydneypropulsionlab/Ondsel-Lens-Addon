@@ -849,6 +849,22 @@ class APIClient:
         return result
 
     @authRequired
+    def addFilesToDirectory(self, directoryID, fileIds):
+        """Put files in a folder (a file is in one folder: take it out of the
+        old one first with removeFilesFromDirectory)."""
+        endpoint = f"directories/{directoryID}"
+        headers = self._set_content_type()
+        payload = {"shouldAddFilesToDirectory": True, "fileIds": list(fileIds)}
+        return self._update(endpoint, headers=headers, data=json.dumps(payload))
+
+    @authRequired
+    def removeFilesFromDirectory(self, directoryID, fileIds):
+        endpoint = f"directories/{directoryID}"
+        headers = self._set_content_type()
+        payload = {"shouldRemoveFilesFromDirectory": True, "fileIds": list(fileIds)}
+        return self._update(endpoint, headers=headers, data=json.dumps(payload))
+
+    @authRequired
     def deleteDirectory(self, directoryID):
         endpoint = f"directories/{directoryID}"
 

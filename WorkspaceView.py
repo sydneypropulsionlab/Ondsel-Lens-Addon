@@ -32,6 +32,7 @@ import AddonManager
 
 import Utils
 import check_links
+import folder_rename
 import version_copies
 
 from DataModels import (
@@ -84,6 +85,7 @@ from components.login_dialog import LoginDialog
 from components.delete_from_lens_dialog import DeleteFromLensDialog
 from components.open_version_dialog import OpenVersionDialog
 from components.make_active_dialog import MakeActiveDialog
+from components.rename_folder_dialog import RenameFolderDialog
 
 from models.profile import ProfileManager, Profile, get_files_path
 
@@ -3441,6 +3443,12 @@ class WorkspaceView(QtWidgets.QScrollArea):
             if self.current_workspace is not None:
                 self.backClicked()
                 return True
+        elif event.key() == QtCore.Qt.Key_F2:
+            items = self.selectedFileItems()
+            if len(items) == 1 and items[0].is_folder:
+                self.keyboardDetailsTimer.stop()
+                self.renameFolder(items[0])
+                return True
         return False
 
     def createSelectionPanel(self):
@@ -4357,6 +4365,9 @@ class WorkspaceView(QtWidgets.QScrollArea):
         uploadAction = menu.addAction("Upload Folder to Lens")
         uploadAction.setEnabled(self.is_connected())
         menu.addSeparator()
+        renameAction = menu.addAction("Rename\u2026")
+        renameAction.setShortcut(QtGui.QKeySequence("F2"))
+        renameAction.setEnabled(self.canRenameFolder(fileItem))
         deleteAction = menu.addAction("Delete Empty Folder")
         deleteLensAction = menu.addAction("Delete Folder from Lens\u2026")
         deleteLensAction.setEnabled(
@@ -4372,6 +4383,237 @@ class WorkspaceView(QtWidgets.QScrollArea):
             Utils.reveal_in_file_manager(folderPath)
         elif action == deleteLensAction:
             self.deleteFromLens([fileItem])
+        elif action == renameAction:
+            self.renameFolder(fileItem)
+
+    # ####
+    # Renaming folders
+    # ####
+
+    def renameOnline(self):
+        wsm = self.currentWorkspaceModel
+        return (
+            wsm is not None
+            and hasattr(wsm, "apiClient")
+            and self.is_connected()
+            and bool(getattr(wsm, "serverAvailable", False))
+        )
+
+    def canRenameFolder(self, fileItem):
+        """A folder on Lens can only be renamed when connected (it must be
+        renamed there too)."""
+        return not self.serverFolderId(fileItem) or self.renameOnline()
+
+    def renameFolderCheck(self, fileItem):
+        """check(name) -> (error, warning) for the rename dialog."""
+        wsm = self.currentWorkspaceModel
+        base = wsm.getFullPath()
+        local = os.listdir(base) if os.path.isdir(base) else []
+
+        def check(name):
+            problem = folder_rename.name_problem(name)
+            if problem:
+                return problem, None
+            key = name.lower()  # Windows: names differing in case are the same
+            if key == fileItem.name.lower():
+                return None, None
+            for other in local:
+                if other.lower() == key:
+                    kind = "folder" if os.path.isdir(Utils.joinPath(base, other)) else "file"
+                    return f"There is already a {kind} named {other} here.", None
+            for item in wsm.files:
+                if item is fileItem or item.name.lower() != key:
+                    continue
+                if item.is_folder and self.serverFolderId(item):
+                    return None, (
+                        f"There is already a folder named {item.name} on Lens "
+                        "(not on this computer). Everything is moved into it."
+                    )
+                kind = "folder" if item.is_folder else "file"
+                return f"There is already a {kind} named {item.name} here.", None
+            return None, None
+
+        return check
+
+    def closeDocumentsForRename(self, paths):
+        """Close the documents among paths that are open in FreeCAD (they are
+        renamed or rewritten).  False when that isn't possible or wanted."""
+        norm = lambda path: os.path.normcase(os.path.abspath(path))  # noqa: E731
+        wanted = {norm(path) for path in paths}
+        docs = [
+            doc
+            for doc in FreeCAD.listDocuments().values()
+            if getattr(doc, "FileName", "") and norm(doc.FileName) in wanted
+        ]
+        if not docs:
+            return True
+
+        def modified(doc):
+            gui_doc = FreeCADGui.getDocument(doc.Name) if FreeCADGui else None
+            return bool(getattr(gui_doc, "Modified", False))
+
+        names = "\n".join(f"  \u2022 {os.path.basename(d.FileName)}" for d in docs)
+        unsaved = [d for d in docs if modified(d)]
+        if unsaved:
+            QMessageBox.warning(
+                self,
+                "Rename folder",
+                "These documents are in the folder or link to it, and are open "
+                "in FreeCAD:\n" + names + "\n\n"
+                + plural(len(unsaved), "document")
+                + " has unsaved changes. Save or close them first.",
+            )
+            return False
+        answer = QMessageBox.question(
+            self,
+            "Rename folder",
+            "These documents are in the folder or link to it, and are open in "
+            "FreeCAD:\n" + names + "\n\nThey have to be closed to rename the "
+            "folder. Close them and continue?",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        if answer != QMessageBox.Yes:
+            return False
+        for doc in docs:
+            FreeCAD.closeDocument(doc.Name)
+        return True
+
+    def renameFolder(self, fileItem):
+        """Rename a folder on Lens and on this computer, and update the links
+        to it in FreeCAD documents (see folder_rename.py)."""
+        wsm = self.currentWorkspaceModel
+        if wsm is None or not fileItem.is_folder:
+            return
+        server_id = self.serverFolderId(fileItem)
+        online = self.renameOnline()
+        if server_id and not online:
+            QMessageBox.information(
+                self,
+                "Rename folder",
+                f"{fileItem.name} is on Lens. Connect to Lens to rename it, so "
+                "it is renamed there as well.",
+            )
+            return
+        dialog = RenameFolderDialog(
+            fileItem.name, self.renameFolderCheck(fileItem), bool(server_id), self
+        )
+        if dialog.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        new_name = dialog.name()
+        old_folder = Utils.joinPath(wsm.getFullPath(), fileItem.name)
+
+        with wait_cursor():
+            affected = (
+                folder_rename.affected_local_documents(wsm.path, old_folder)
+                if os.path.isdir(wsm.path)
+                else []
+            )
+        if not self.closeDocumentsForRename(affected):
+            return
+
+        progress = QtWidgets.QProgressDialog(
+            f"Renaming {fileItem.name}\u2026", "", 0, 0, self
+        )
+        progress.setWindowTitle("Rename folder")
+        progress.setCancelButton(None)
+        progress.setWindowModality(QtCore.Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setMinimumWidth(420)
+
+        def step(text):
+            progress.setLabelText(text)
+            QApplication.processEvents()
+
+        result = None
+        error = None
+        watcher = getattr(wsm, "watcher", None)
+        if watcher is not None:
+            watcher.blockSignals(True)
+        try:
+            with wait_cursor():
+                result = folder_rename.rename_folder(
+                    wsm, fileItem.name, new_name, server_id, online, step
+                )
+        except Exception as e:
+            logger.error(f"Renaming {fileItem.name} failed: {e}")
+            error = str(e)
+        finally:
+            progress.close()
+            if watcher is not None:
+                watcher.blockSignals(False)
+
+        with wait_cursor():
+            self.handle_api_call(wsm.refreshModel, "")
+        self.refreshSearchIndex()
+        self.showDetailsPlaceholder()
+        if result and (result["renamed on lens"] or result["renamed locally"]):
+            self.reselectFile(new_name)
+        if error is not None:
+            QMessageBox.warning(
+                self, "Rename folder", f"Renaming {fileItem.name} failed: {error}"
+            )
+        else:
+            self.showRenameSummary(fileItem.name, new_name, result)
+
+    def showRenameSummary(self, old_name, new_name, result):
+        def listing(names):
+            shown = [f"  \u2022 {n}" for n in names[:8]]
+            if len(names) > 8:
+                shown.append(f"  \u2026 and {len(names) - 8} more")
+            return "\n".join(shown)
+
+        if result["lens failures"]:
+            problems = [f"{path}: {error}" for path, error in result["lens failures"]]
+            QMessageBox.warning(
+                self,
+                "Rename folder",
+                f"{old_name} could not be completely renamed on Lens:\n"
+                + listing(problems)
+                + "\n\nNothing was changed on this computer. Rename "
+                f"{old_name} to {new_name} again to finish: what was already "
+                f"moved on Lens is in the folder {new_name}.",
+            )
+            return
+        if result["local error"]:
+            error = result["local error"]
+            if result["renamed on lens"]:
+                text = (
+                    f"Renamed {old_name} to {new_name} on Lens, but the folder "
+                    f"on this computer could not be renamed:\n{error}\n\n"
+                    "Close programs that use files in it (an Explorer window, "
+                    f"a document), then rename it to {new_name} yourself. Links "
+                    "in documents that use it were not updated."
+                )
+            else:
+                text = f"{old_name} could not be renamed:\n{error}"
+            QMessageBox.warning(self, "Rename folder", text)
+            return
+
+        lines = [f"Renamed {old_name} to {new_name}."]
+        if result["rewritten"]:
+            lines.append(
+                f"Updated the links in {plural(len(result['rewritten']), 'document')}:\n"
+                + listing(result["rewritten"])
+            )
+        else:
+            lines.append("No documents link to files in this folder.")
+        if result["uploaded"]:
+            lines.append(
+                f"Uploaded {plural(len(result['uploaded']), 'document')} with "
+                "updated links to Lens as a new version."
+            )
+        if result["not uploaded"]:
+            lines.append(
+                "These documents have changes that are not on Lens, so they were "
+                "updated only on this computer. Upload them when you are ready:\n"
+                + listing(result["not uploaded"])
+            )
+        if result["failed"]:
+            problems = [f"{name}: {error}" for name, error in result["failed"]]
+            lines.append("These could not be updated:\n" + listing(problems))
+        box = QMessageBox.warning if result["failed"] else QMessageBox.information
+        box(self, "Rename folder", "\n\n".join(lines))
 
     def showMultiSelectionContextMenu(self, items, pos):
         menu = QtGui.QMenu()
