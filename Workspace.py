@@ -16,6 +16,7 @@ import os
 import datetime
 import shutil
 import uuid
+import re
 import requests
 import APIClient
 
@@ -120,6 +121,68 @@ class TokenRefreshThread(QThread):
             self.sleep(600)
 
 
+def workspace_folder_name(name, workspace_id):
+    """<name>-<id>: readable in the file manager, and still unique (and
+    found again) when the workspace is renamed on Lens."""
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "").strip().rstrip(". ")
+    return f"{safe}-{workspace_id}" if safe else workspace_id
+
+
+def _documents_open_in(folder):
+    try:
+        import FreeCAD
+
+        root = os.path.normcase(os.path.abspath(folder)) + os.sep
+        return [
+            doc.FileName
+            for doc in FreeCAD.listDocuments().values()
+            if getattr(doc, "FileName", "")
+            and os.path.normcase(os.path.abspath(doc.FileName)).startswith(root)
+        ]
+    except Exception:
+        return []
+
+
+def workspace_folder(files_path, name, workspace_id):
+    """The local folder of a workspace: <files_path>/<name>-<id>.
+
+    A folder of the same workspace with another name (the old <id> naming, or
+    <old name>-<id> after a rename on Lens) is renamed.  When that is not
+    possible (documents in it are open in FreeCAD, files in use), the
+    existing folder is used as it is."""
+    wanted = Utils.joinPath(files_path, workspace_folder_name(name, workspace_id))
+    if os.path.isdir(wanted):
+        return wanted
+    try:
+        entries = os.listdir(files_path)
+    except OSError:
+        return wanted
+    existing = [
+        entry
+        for entry in entries
+        if (entry == workspace_id or entry.endswith("-" + workspace_id))
+        and os.path.isdir(os.path.join(files_path, entry))
+    ]
+    if not existing:
+        return wanted
+    old = Utils.joinPath(files_path, existing[0])
+    if os.path.normcase(old) == os.path.normcase(wanted):
+        return old  # only the case of the name differs
+    open_docs = _documents_open_in(old)
+    if open_docs:
+        logger.info(
+            f"Not renaming {old} to {wanted}: documents in it are open in FreeCAD"
+        )
+        return old
+    try:
+        os.rename(old, wanted)
+        logger.info(f"Renamed the workspace folder {old} to {wanted}")
+        return wanted
+    except OSError as e:
+        logger.warning(f"Could not rename {old} to {wanted}: {e}")
+        return old
+
+
 class WorkspaceModel(QAbstractTableModel):
     NameRole = Qt.UserRole + 1
     NameAndIsFolderRole = Qt.UserRole + 2
@@ -160,7 +223,7 @@ class WorkspaceModel(QAbstractTableModel):
         files_path = kwargs.get("files_path") or Utils.joinPath(
             CACHE_PATH, kwargs.get("profile_name", "")
         )
-        self.path = Utils.joinPath(files_path, self._id)
+        self.path = workspace_folder(files_path, self.name, self._id)
         self.subPath = kwargs.get("subPath", "")
         self.files = []
 
