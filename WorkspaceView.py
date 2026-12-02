@@ -1550,8 +1550,16 @@ class WorkspaceView(QtWidgets.QScrollArea):
             self.current_workspace = self.workspacesModel.data(index)
             self.setWorkspaceModel()
 
+    def releaseWorkspaceModel(self):
+        """The previous workspace no longer watches its folder (a watched
+        folder can't be moved, e.g. into its organization folder)."""
+        model = getattr(self, "currentWorkspaceModel", None)
+        if model is not None and hasattr(model, "stopWatching"):
+            model.stopWatching()
+
     def setWorkspaceModel(self):
         profile = self.profile_manager.get_current_profile()
+        self.releaseWorkspaceModel()
         self.currentWorkspaceModel = ServerWorkspaceModel(
             self.current_workspace,
             apiClient=self.api,
@@ -1576,6 +1584,7 @@ class WorkspaceView(QtWidgets.QScrollArea):
         # self.synchronizeAction.setVisible(False)
         # self.synchronizeAction.triggered.disconnect()
         self.current_workspace = None
+        self.releaseWorkspaceModel()
         self.currentWorkspaceModel = None
         self.form.fileList.setModel(None)
         self.form.fileGrid.setModel(None)

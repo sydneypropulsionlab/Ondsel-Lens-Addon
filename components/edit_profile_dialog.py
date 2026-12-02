@@ -93,7 +93,11 @@ class EditProfileDialog(QDialog):
         label = QLabel("Files Location")
         label.setToolTip(
             "Folder where the workspace files of this server are stored, "
-            "e.g. a Dropbox folder. Leave empty to use the Lens cache."
+            "e.g. a Dropbox folder. Leave empty to use the Lens cache.\n\n"
+            "Inside it there is a folder per organization, with a folder per "
+            "workspace:\n"
+            "    <Organization>-<id>/<Workspace>-<id>\n"
+            "Existing workspace folders are moved there when you open them."
         )
         self.ui.formLayout.addRow(label, row)
 

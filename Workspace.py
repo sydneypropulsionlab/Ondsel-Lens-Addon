@@ -143,44 +143,82 @@ def _documents_open_in(folder):
         return []
 
 
-def workspace_folder(files_path, name, workspace_id):
-    """The local folder of a workspace: <files_path>/<name>-<id>.
-
-    A folder of the same workspace with another name (the old <id> naming, or
-    <old name>-<id> after a rename on Lens) is renamed.  When that is not
-    possible (documents in it are open in FreeCAD, files in use), the
-    existing folder is used as it is."""
-    wanted = Utils.joinPath(files_path, workspace_folder_name(name, workspace_id))
-    if os.path.isdir(wanted):
-        return wanted
+def _folder_with_id(folder, item_id):
+    """The sub folder of folder named <id> or <anything>-<id>, or None."""
     try:
-        entries = os.listdir(files_path)
+        entries = sorted(os.listdir(folder))
     except OSError:
-        return wanted
-    existing = [
-        entry
-        for entry in entries
-        if (entry == workspace_id or entry.endswith("-" + workspace_id))
-        and os.path.isdir(os.path.join(files_path, entry))
-    ]
-    if not existing:
-        return wanted
-    old = Utils.joinPath(files_path, existing[0])
-    if os.path.normcase(old) == os.path.normcase(wanted):
+        return None
+    for entry in entries:
+        if (entry == item_id or entry.endswith("-" + item_id)) and os.path.isdir(
+            os.path.join(folder, entry)
+        ):
+            return Utils.joinPath(folder, entry)
+    return None
+
+
+def _move_folder(old, wanted):
+    """Rename (or move) old to wanted and return where the folder is: old
+    when documents in it are open in FreeCAD (they would be saved in the old
+    place again) or when it fails (files in use)."""
+    if os.path.normcase(os.path.abspath(old)) == os.path.normcase(
+        os.path.abspath(wanted)
+    ):
         return old  # only the case of the name differs
-    open_docs = _documents_open_in(old)
-    if open_docs:
+    if _documents_open_in(old):
         logger.info(
-            f"Not renaming {old} to {wanted}: documents in it are open in FreeCAD"
+            f"Not moving {old} to {wanted}: documents in it are open in FreeCAD"
         )
         return old
     try:
+        os.makedirs(os.path.dirname(wanted), exist_ok=True)
         os.rename(old, wanted)
-        logger.info(f"Renamed the workspace folder {old} to {wanted}")
+        logger.info(f"Moved the folder {old} to {wanted}")
         return wanted
     except OSError as e:
-        logger.warning(f"Could not rename {old} to {wanted}: {e}")
+        logger.warning(f"Could not move {old} to {wanted}: {e}")
         return old
+
+
+def organization_folder(files_path, name, organization_id):
+    """The local folder of an organization: <files_path>/<name>-<id>.  A
+    folder of the organization with another name (renamed on Lens) is
+    renamed."""
+    wanted = Utils.joinPath(
+        files_path, workspace_folder_name(name, organization_id)
+    )
+    if os.path.isdir(wanted):
+        return wanted
+    old = _folder_with_id(files_path, organization_id)
+    return _move_folder(old, wanted) if old else wanted
+
+
+def workspace_folder(
+    files_path, name, workspace_id, organization_name=None, organization_id=None
+):
+    """The local folder of a workspace:
+
+        <files_path>/<organization name>-<id>/<workspace name>-<id>
+
+    (<files_path>/<workspace name>-<id> without an organization).
+
+    A folder of the same workspace somewhere else is moved there: one with
+    another name (the old <id> naming, or <old name>-<id> after a rename on
+    Lens), or directly in files_path (before there were organization
+    folders).  When that is not possible (documents in it are open in
+    FreeCAD, files in use), the existing folder is used as it is."""
+    parent = (
+        organization_folder(files_path, organization_name, organization_id)
+        if organization_id
+        else files_path
+    )
+    wanted = Utils.joinPath(parent, workspace_folder_name(name, workspace_id))
+    if os.path.isdir(wanted):
+        return wanted
+    old = _folder_with_id(parent, workspace_id)
+    if old is None and parent != files_path:
+        old = _folder_with_id(files_path, workspace_id)
+    return _move_folder(old, wanted) if old else wanted
 
 
 class WorkspaceModel(QAbstractTableModel):
@@ -223,7 +261,14 @@ class WorkspaceModel(QAbstractTableModel):
         files_path = kwargs.get("files_path") or Utils.joinPath(
             CACHE_PATH, kwargs.get("profile_name", "")
         )
-        self.path = workspace_folder(files_path, self.name, self._id)
+        organization = workspaceDict.get("organization") or {}
+        self.path = workspace_folder(
+            files_path,
+            self.name,
+            self._id,
+            organization.get("name"),
+            self.organizationId or organization.get("_id"),
+        )
         self.subPath = kwargs.get("subPath", "")
         self.files = []
 
@@ -231,6 +276,14 @@ class WorkspaceModel(QAbstractTableModel):
         self.watcher.fileChanged.connect(self.refreshModel)
         self.watcher.directoryChanged.connect(self.refreshModel)
         self.watcher.addPath(self.path)
+
+    def stopWatching(self):
+        """Stop watching the workspace folder.  On Windows a watched folder
+        (and the folders around it) can't be renamed or moved, so do this
+        when the model is no longer used."""
+        paths = list(self.watcher.directories()) + list(self.watcher.files())
+        if paths:
+            self.watcher.removePaths(paths)
 
     def clearModel(self):
         self.beginResetModel()
